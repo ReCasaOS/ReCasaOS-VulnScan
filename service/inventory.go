@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -19,6 +20,11 @@ type Container struct {
 	ImageID string
 	// Project is the compose project, which is the app; empty for a container made by hand.
 	Project string
+	// Service is its service in that compose project; empty for a container made by hand.
+	Service string
+	// ImageRef is the image as the container names it, as "linuxserver/jellyfin:10.9.11"; empty
+	// when it names an id.
+	ImageRef string
 	// ImageSize is 0 when the image is gone.
 	ImageSize int64
 }
@@ -31,6 +37,41 @@ type Image struct {
 	Apps []string
 	// Loose are the containers of this image that belong to no compose project.
 	Loose []string
+	// Uses says how the containers of this image name it, and as which service: what a person
+	// knows the image by. Only the containers that say either are kept.
+	Uses []Use `json:",omitempty"`
+}
+
+// Use is how one container names its image.
+type Use struct {
+	// Owner is the compose project, or the container's name when it belongs to none.
+	Owner   string
+	Service string
+	Ref     string
+}
+
+func (a Use) compare(b Use) int {
+	return cmp.Or(strings.Compare(a.Owner, b.Owner), strings.Compare(a.Service, b.Service), strings.Compare(a.Ref, b.Ref))
+}
+
+// sameImages says whether two inventories hold the same images for the same apps and loose
+// containers, whatever the names their containers give them.
+func sameImages(a, b []Image) bool {
+	return slices.EqualFunc(a, b, func(x, y Image) bool {
+		return x.ID == y.ID && x.Size == y.Size && slices.Equal(x.Apps, y.Apps) && slices.Equal(x.Loose, y.Loose)
+	})
+}
+
+// isID says whether a container names its image by an id: "sha256:…", or the bare hex of one.
+func isID(ref string) bool {
+	if strings.HasPrefix(ref, "sha256:") {
+		return true
+	}
+	if len(ref) < 12 || len(ref) > 64 {
+		return false
+	}
+
+	return strings.Trim(ref, "0123456789abcdef") == ""
 }
 
 // GroupImages gives one entry per image, sorted by id, with its apps and loose containers
@@ -43,10 +84,15 @@ func GroupImages(containers []Container) []Image {
 			image = &Image{ID: c.ImageID, Size: c.ImageSize}
 			byID[c.ImageID] = image
 		}
+		owner := c.Project
 		if c.Project != "" {
 			image.Apps = append(image.Apps, c.Project)
 		} else {
 			image.Loose = append(image.Loose, c.Name)
+			owner = c.Name
+		}
+		if c.Service != "" || c.ImageRef != "" {
+			image.Uses = append(image.Uses, Use{Owner: owner, Service: c.Service, Ref: c.ImageRef})
 		}
 	}
 
@@ -55,6 +101,8 @@ func GroupImages(containers []Container) []Image {
 		slices.Sort(image.Apps)
 		slices.Sort(image.Loose)
 		image.Apps, image.Loose = slices.Compact(image.Apps), slices.Compact(image.Loose)
+		slices.SortFunc(image.Uses, Use.compare)
+		image.Uses = slices.Compact(image.Uses)
 		images = append(images, *image)
 	}
 	slices.SortFunc(images, func(a, b Image) int { return strings.Compare(a.ID, b.ID) })
@@ -112,6 +160,7 @@ func (d *DockerSocket) get(ctx context.Context, path string, into interface{}) (
 func (d *DockerSocket) Containers(ctx context.Context) ([]Container, error) {
 	var listed []struct {
 		Names   []string
+		Image   string
 		ImageID string
 		Labels  map[string]string
 	}
@@ -135,7 +184,20 @@ func (d *DockerSocket) Containers(ctx context.Context) ([]Container, error) {
 		if len(l.Names) > 0 {
 			name = strings.TrimPrefix(l.Names[0], "/")
 		}
-		containers = append(containers, Container{Name: name, ImageID: l.ImageID, Project: l.Labels["com.docker.compose.project"], ImageSize: sizes[l.ImageID]})
+		// a container made from an id, or whose tag was since moved to another image, is listed by id
+		service, ref := l.Labels["com.docker.compose.service"], l.Image
+		if isID(ref) {
+			ref = ""
+		}
+		// "docker compose run" makes a container for one command: it is of the app, and names
+		// nothing, or a job run every minute would have the names change every minute
+		if l.Labels["com.docker.compose.oneoff"] == "True" {
+			service, ref = "", ""
+		}
+		containers = append(containers, Container{
+			Name: name, ImageID: l.ImageID, Project: l.Labels["com.docker.compose.project"], ImageSize: sizes[l.ImageID],
+			Service: service, ImageRef: ref,
+		})
 	}
 
 	return containers, nil

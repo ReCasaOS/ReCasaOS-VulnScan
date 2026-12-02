@@ -144,6 +144,49 @@ func (image Image) uses(name string) bool {
 	return slices.Contains(image.Apps, name) || slices.Contains(image.Loose, name)
 }
 
+// Name is one way an app names one of its images: the image as its containers name it, and
+// the compose services of the app that run it under that name, sorted. Ref is empty for the
+// containers made from an id, or whose tag has since moved to another image; Services for a
+// container made by hand.
+type Name struct {
+	Ref      string
+	Services []string
+}
+
+// Names is how an app (or a loose container of that name) names each of its images, by image
+// id: one Name per reference, those a service runs first, then by reference. An image no
+// container names is not in it.
+func Names(app string, images []Image) map[string][]Name {
+	names := map[string][]Name{}
+	for _, image := range images {
+		var named []Name
+		for _, use := range image.Uses { // sorted, so the services of a reference are too
+			if use.Owner != app || (use.Service == "" && use.Ref == "") {
+				continue
+			}
+			at := slices.IndexFunc(named, func(name Name) bool { return name.Ref == use.Ref })
+			if at < 0 {
+				named, at = append(named, Name{Ref: use.Ref}), len(named)
+			}
+			if use.Service != "" && !slices.Contains(named[at].Services, use.Service) {
+				named[at].Services = append(named[at].Services, use.Service)
+			}
+		}
+		slices.SortFunc(named, func(a, b Name) int {
+			if (len(a.Services) == 0) != (len(b.Services) == 0) {
+				return cmp.Compare(len(b.Services), len(a.Services)) // only one is 0
+			}
+
+			return cmp.Compare(a.Ref, b.Ref)
+		})
+		if len(named) > 0 {
+			names[image.ID] = named
+		}
+	}
+
+	return names
+}
+
 // Detail is the result of each image of an app (or of a loose container of that name), by
 // image id; an image not scanned yet has an empty result. found is false when nothing on the
 // box has that name.

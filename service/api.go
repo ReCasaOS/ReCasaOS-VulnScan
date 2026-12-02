@@ -105,15 +105,32 @@ func (a *API) App(name string) (codegen.AppDetail, bool) {
 	}
 
 	lists := a.Scanner.lists()
+	names := Names(name, images)
 	detail := codegen.AppDetail{App: name, Images: make([]codegen.ImageFindings, 0, len(byImage))}
 	for id, result := range byImage {
 		findings := make([]codegen.Finding, 0, len(result.Findings))
 		for _, f := range result.Findings {
 			findings = append(findings, apiFinding(f, lists))
 		}
-		detail.Images = append(detail.Images, codegen.ImageFindings{
+		image := codegen.ImageFindings{
 			ImageId: id, OsOnly: result.OSOnly, Skipped: result.Skipped, ScannedAt: timeOrNil(result.ScannedAt), Findings: findings,
-		})
+		}
+		// what a person knows the image by; left out when its containers do not say
+		if named := names[id]; len(named) > 0 {
+			said := make([]codegen.ImageName, 0, len(named))
+			for _, n := range named {
+				one := codegen.ImageName{}
+				if n.Ref != "" {
+					one.Image = &n.Ref
+				}
+				if len(n.Services) > 0 {
+					one.Services = &n.Services
+				}
+				said = append(said, one)
+			}
+			image.Names = &said
+		}
+		detail.Images = append(detail.Images, image)
 	}
 	slices.SortFunc(detail.Images, func(x, y codegen.ImageFindings) int {
 		if x.ImageId < y.ImageId {

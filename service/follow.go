@@ -13,7 +13,8 @@ import (
 var followRetry = 10 * time.Second
 
 // Follow scans when the images the apps run are no longer those of the last pass: an app
-// was installed, updated or removed, and its results must not wait for the night. changes
+// was installed, updated or removed, and its results must not wait for the night. When they
+// are the same images, it only takes how the containers name them now (rename). changes
 // tells each container made or removed until its stream is lost (DockerSocket.Changes); it is asked
 // again then, and what changed meanwhile is looked for. Follow returns when ctx ends.
 func (s *Scanner) Follow(ctx context.Context, changes func(ctx context.Context, on func()) error) {
@@ -47,12 +48,14 @@ func (s *Scanner) Follow(ctx context.Context, changes func(ctx context.Context, 
 			return
 		case <-wake:
 		}
-		if !s.appsChanged(ctx) {
-			continue
+		var late bool // a pass runs, which may have listed the containers before this change
+		if listed, changed := s.appsChanged(ctx); changed {
+			// the pass waits by itself for the update that made the containers to be over
+			late = s.Pass(ctx) == ErrRunning
+		} else {
+			late = !s.rename(listed)
 		}
-		// the pass waits by itself for the update that made the containers to be over
-		if s.Pass(ctx) == ErrRunning {
-			// the pass that runs may have listed the containers before this change
+		if late {
 			select {
 			case <-ctx.Done():
 				return
@@ -63,17 +66,18 @@ func (s *Scanner) Follow(ctx context.Context, changes func(ctx context.Context, 
 	}
 }
 
-// appsChanged says whether the apps run other images than at the last pass. Containers
-// made by hand do not count: a job that makes one every minute must not scan every minute,
-// and the night scans them.
-func (s *Scanner) appsChanged(ctx context.Context) bool {
+// appsChanged says whether the apps run other images than at the last pass, and gives the
+// images of today. Containers made by hand do not count: a job that makes one every minute
+// must not scan every minute, and the night scans them.
+func (s *Scanner) appsChanged(ctx context.Context) ([]Image, bool) {
 	listed, err := s.Docker.Containers(ctx)
 	if err != nil {
-		return false // Docker does not answer: the stream is lost too, and looks again
+		return nil, false // Docker does not answer: the stream is lost too, and looks again
 	}
+	today := GroupImages(listed)
 	_, inventory := s.Snapshot()
 
-	return !maps.Equal(appImages(GroupImages(listed)), appImages(inventory))
+	return today, !maps.Equal(appImages(today), appImages(inventory))
 }
 
 // appImages is the apps of each image an app uses.

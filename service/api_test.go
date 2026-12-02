@@ -85,6 +85,43 @@ func TestAPIAppsAndApp(t *testing.T) {
 	if detail, _ := api.App("b"); detail.Images[0].Findings == nil {
 		t.Fatal("findings is null")
 	}
+	// containers that say neither a service nor a name leave the names out of the answer
+	if detail.Images[0].Names != nil {
+		t.Fatalf("names nobody gave: %+v", detail.Images[0])
+	}
+}
+
+// The image of an app is named as its containers name it, with the services that run it.
+func TestAPIAppNamesItsImages(t *testing.T) {
+	r := newRig(t)
+	web, worker, db := app("a", "sha256:1"), app("a", "sha256:1"), app("a", "sha256:2")
+	web.Service, web.ImageRef = "web", "nginx:1.27"
+	worker.Name, worker.Service, worker.ImageRef = "a-worker-1", "worker", "nginx:stable"
+	db.Name, db.Service = "a-db-1", "db" // made from an id
+	r.containers = []Container{web, worker, db, {Name: "byhand", ImageID: "sha256:3", ImageSize: 1 << 30}}
+	r.reports["sha256:1"], r.reports["sha256:2"], r.reports["sha256:3"] = report(), report(), report()
+	r.pass()
+
+	said := func(app string) string {
+		detail, _ := newAPI(r).App(app)
+		var names []interface{}
+		for _, image := range detail.Images {
+			names = append(names, image.Names)
+		}
+		out, err := json.Marshal(names)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return string(out)
+	}
+	if got, want := said("a"), `[[{"image":"nginx:1.27","services":["web"]},{"image":"nginx:stable","services":["worker"]}],[{"services":["db"]}]]`; got != want {
+		t.Fatalf("%s, want %s", got, want)
+	}
+	// a container made by hand from an id: no name at all, and the field is left out
+	if got := said("byhand"); got != `[null]` {
+		t.Fatal(got)
+	}
 }
 
 // The grid of app-management is read at most every five minutes, and an answer that cannot

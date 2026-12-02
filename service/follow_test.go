@@ -5,6 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -148,6 +151,160 @@ func TestFollowScansAChangeMadeDuringAPass(t *testing.T) {
 
 	if state, _ := r.Snapshot(); len(state.Inventory) != 1 || state.Inventory[0].ID != "sha256:2" {
 		t.Fatalf("inventory %+v: want the new image", state.Inventory)
+	}
+}
+
+// waitUses waits for the one image of the inventory to be named so, and for no pass to run.
+func (r *rig) waitUses(t *testing.T, want []Use) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(2 * time.Millisecond) {
+		_, images := r.Snapshot()
+		if len(images) == 1 && reflect.DeepEqual(images[0].Uses, want) && !r.Running() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("inventory %+v: want the uses %+v", images, want)
+		}
+	}
+}
+
+// How the containers name an image is no change of what the apps run: it is taken without a
+// scan, as soon as the module starts, whose kept inventory may come from a version that knew
+// no names. The inventory stays the last pass's in all else.
+func TestFollowTakesTheNamesWithoutAScan(t *testing.T) {
+	r := newRig(t)
+	r.setContainers(app("a", "sha256:1"))
+	r.reports["sha256:1"] = report()
+	r.pass()
+	night := r.now
+	r.now = night.Add(time.Hour)
+	named := app("a", "sha256:1")
+	named.Service, named.ImageRef = "web", "nginx:1.27"
+	// a job made by hand on the same image since the pass is not of its inventory
+	r.setContainers(named, Container{Name: "job", ImageID: "sha256:1", ImageRef: "nginx:latest", ImageSize: 1 << 30})
+	_, stop := r.follow(t)
+	defer stop()
+
+	want := []Use{{Owner: "a", Service: "web", Ref: "nginx:1.27"}}
+	r.waitUses(t, want)
+	state, images := r.Snapshot()
+	if scans := r.scanned(); len(scans) != 1 || !state.LastRun.Equal(night) || len(images[0].Loose) != 0 {
+		t.Fatalf("scans %v, last run %v, inventory %+v: want the names only", scans, state.LastRun, images)
+	}
+	if kept := Load(r.Dir).Inventory; len(kept) != 1 || !reflect.DeepEqual(kept[0].Uses, want) {
+		t.Fatalf("kept %+v: the names are lost with a restart", kept)
+	}
+
+	// a container made from an id has no name left to say
+	r.setContainers(app("a", "sha256:1"))
+	if !r.rename(GroupImages([]Container{app("a", "sha256:1")})) {
+		t.Fatal("no pass runs")
+	}
+	if _, images := r.Snapshot(); len(images[0].Uses) != 0 {
+		t.Fatalf("uses %+v", images[0].Uses)
+	}
+}
+
+// A look that finds the names it knows writes nothing, and holds nothing up while a pass
+// runs. A job made by hand that comes and goes on an image of the box keeps the name the
+// pass knew it by: neither its end nor its return is a write.
+func TestRenameWritesOnlyWhatChanged(t *testing.T) {
+	r := newRig(t)
+	web := app("a", "sha256:1")
+	web.Service, web.ImageRef = "web", "nginx:1.27"
+	// named to come before the app: the names are kept in order
+	job := Container{Name: "0job", ImageID: "sha256:1", ImageRef: "nginx:latest", ImageSize: 1 << 30}
+	r.setContainers(web, job)
+	r.reports["sha256:1"] = report()
+	r.pass()
+	_, pass := r.Snapshot()
+	file := filepath.Join(r.Dir, stateFile)
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, listed := range [][]Container{{web, job}, {web}, {web, job}} {
+		if !r.rename(GroupImages(listed)) {
+			t.Fatalf("%+v: no pass runs", listed)
+		}
+		if _, err := os.Stat(file); !os.IsNotExist(err) {
+			t.Fatalf("%+v: the state was written for names it had (%v)", listed, err)
+		}
+		if _, images := r.Snapshot(); !reflect.DeepEqual(images, pass) {
+			t.Fatalf("%+v: inventory %+v, want that of the pass %+v", listed, images, pass)
+		}
+	}
+
+	// the job made again under another name for the image is a change
+	job.ImageRef = "nginx:stable"
+	if !r.rename(GroupImages([]Container{web, job})) {
+		t.Fatal("no pass runs")
+	}
+	want := []Use{{Owner: "0job", Ref: "nginx:stable"}, {Owner: "a", Service: "web", Ref: "nginx:1.27"}}
+	if kept := Load(r.Dir).Inventory; len(kept) != 1 || !reflect.DeepEqual(kept[0].Uses, want) {
+		t.Fatalf("kept %+v, want the uses %+v", kept, want)
+	}
+	// gone, it keeps that name; there and made from an id, or its tag moved since, it has none
+	job.ImageRef = ""
+	for _, step := range []struct {
+		listed []Container
+		want   []Use
+	}{{[]Container{web}, want}, {[]Container{web, job}, want[1:]}} {
+		if !r.rename(GroupImages(step.listed)) {
+			t.Fatal("no pass runs")
+		}
+		if _, images := r.Snapshot(); !reflect.DeepEqual(images[0].Uses, step.want) {
+			t.Fatalf("%+v: uses %+v, want %+v", step.listed, images[0].Uses, step.want)
+		}
+	}
+	job.ImageRef = "nginx:stable"
+	r.rename(GroupImages([]Container{web, job}))
+
+	// while a pass runs, names that did not change are no reason to look again
+	r.block, r.entered = make(chan struct{}), make(chan struct{}, 10)
+	if !r.Start(context.Background()) {
+		t.Fatal("the pass did not start")
+	}
+	<-r.entered
+	if !r.rename(GroupImages([]Container{web, job})) {
+		t.Fatal("the same names are to be taken again after the pass")
+	}
+	close(r.block)
+	r.waitScans(t, 2)
+}
+
+// A pass that runs ends by writing the inventory it listed at its start: names that changed
+// meanwhile are not written under it, they are taken once it is over, and it loses nothing.
+func TestFollowTakesTheNamesOnceThePassIsOver(t *testing.T) {
+	r := newRig(t)
+	followRetry = 5 * time.Millisecond
+	t.Cleanup(func() { followRetry = 10 * time.Second })
+	r.setContainers(app("a", "sha256:1"))
+	r.reports["sha256:1"] = report("HIGH CVE-1")
+	r.pass()
+	r.block, r.entered = make(chan struct{}), make(chan struct{}, 10)
+	if !r.Start(context.Background()) {
+		t.Fatal("the pass did not start")
+	}
+	<-r.entered // the pass has listed the containers and waits in its scan
+
+	named := app("a", "sha256:1")
+	named.Service, named.ImageRef = "web", "nginx:1.27"
+	r.setContainers(named)
+	if r.rename(GroupImages([]Container{named})) {
+		t.Fatal("names taken while a pass runs")
+	}
+	if _, images := r.Snapshot(); len(images[0].Uses) != 0 {
+		t.Fatalf("uses %+v written under a pass", images[0].Uses)
+	}
+	_, stop := r.follow(t)
+	defer stop()
+	time.Sleep(20 * time.Millisecond) // Follow finds the pass running
+	close(r.block)
+
+	r.waitUses(t, []Use{{Owner: "a", Service: "web", Ref: "nginx:1.27"}})
+	if state, _ := r.Snapshot(); len(state.Images["sha256:1"].Findings) != 1 || len(r.scanned()) != 2 {
+		t.Fatalf("results %+v, scans %v: want those of the pass, and no other scan", state.Images, r.scanned())
 	}
 }
 
