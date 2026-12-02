@@ -92,6 +92,47 @@ func TestDetail(t *testing.T) {
 	}
 }
 
+func TestNames(t *testing.T) {
+	images := []Image{
+		{ID: "sha256:1", Apps: []string{"app", "other"}, Uses: []Use{
+			{Owner: "app", Service: "admin", Ref: "nginx:1.27"}, {Owner: "app", Service: "web", Ref: "nginx:1.27"}, {Owner: "other", Service: "proxy", Ref: "nginx:stable"},
+		}},
+		// kept by a module that knew no names: nothing to say
+		{ID: "sha256:2", Apps: []string{"app"}},
+		{ID: "sha256:3", Loose: []string{"byhand"}, Uses: []Use{{Owner: "byhand", Ref: "redis:7"}}},
+		// three services of the app on one image: two references, and one made from an id
+		{ID: "sha256:4", Apps: []string{"app"}, Uses: []Use{
+			{Owner: "app", Service: "old"}, {Owner: "app", Service: "web", Ref: "site:2"}, {Owner: "app", Service: "worker", Ref: "site:1"},
+		}},
+	}
+
+	for app, want := range map[string]map[string][]Name{
+		"app": {
+			"sha256:1": {{Ref: "nginx:1.27", Services: []string{"admin", "web"}}},
+			"sha256:4": {{Services: []string{"old"}}, {Ref: "site:1", Services: []string{"worker"}}, {Ref: "site:2", Services: []string{"web"}}},
+		},
+		// each app by its own words for the image they share
+		"other":  {"sha256:1": {{Ref: "nginx:stable", Services: []string{"proxy"}}}},
+		"byhand": {"sha256:3": {{Ref: "redis:7"}}},
+		// an app that is not on the box
+		"nothing": {},
+	} {
+		if got := Names(app, images); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %+v, want %+v", app, got, want)
+		}
+	}
+
+	// a loose container that bears the app's name: its reference comes after those of the
+	// services, and is said once when it is one of theirs
+	shared := []Image{{ID: "sha256:1", Apps: []string{"x"}, Loose: []string{"x"}, Uses: []Use{
+		{Owner: "x", Ref: "nginx:1.27"}, {Owner: "x", Ref: "nginx:latest"}, {Owner: "x", Service: "web", Ref: "nginx:1.27"},
+	}}}
+	want := []Name{{Ref: "nginx:1.27", Services: []string{"web"}}, {Ref: "nginx:latest"}}
+	if got := Names("x", shared)["sha256:1"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("%+v, want %+v", got, want)
+	}
+}
+
 // appManagement stands in for AppManagement: it answers the two reads, to internal requests only.
 func appManagement(t *testing.T, operations, grid string) (runtimePath string) {
 	t.Helper()

@@ -894,6 +894,36 @@ func TestStartAppScansAllWhenTheBoxChanged(t *testing.T) {
 	}
 }
 
+// How the containers name an image is no change of the box: the one app is still scanned alone,
+// and the names are kept as they are now.
+func TestStartAppKeepsToItsImagesWhenOnlyANameChanged(t *testing.T) {
+	r := newRig(t)
+	r.containers = []Container{app("a", "sha256:1"), app("b", "sha256:2")}
+	r.pass()
+	night := r.now
+	r.scans = nil
+	r.now = night.Add(time.Hour)
+	named := app("b", "sha256:2")
+	named.Service, named.ImageRef = "web", "nginx:1.27"
+	r.containers = []Container{app("a", "sha256:1"), named}
+
+	if err := r.StartApp(context.Background(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	r.waitIdle()
+
+	if !reflect.DeepEqual(r.scans, []string{"sha256:1"}) {
+		t.Fatalf("scans %v, want the image of a only", r.scans)
+	}
+	state, images := r.Snapshot()
+	if !state.LastRun.Equal(night) {
+		t.Fatalf("last run %v: a name is not a full pass", state.LastRun)
+	}
+	if got := Names("b", images)["sha256:2"]; !reflect.DeepEqual(got, []Name{{Ref: "nginx:1.27", Services: []string{"web"}}}) {
+		t.Fatalf("the name of today is not kept: %+v", got)
+	}
+}
+
 // One app scanned fine says nothing of why the last full pass stopped; one that fails says
 // why it did.
 func TestStartAppLastError(t *testing.T) {

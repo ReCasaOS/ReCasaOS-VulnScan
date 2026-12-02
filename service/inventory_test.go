@@ -39,6 +39,50 @@ func TestGroupImagesTwoServices(t *testing.T) {
 	}
 }
 
+// The services of an app that run an image, and the image as they name it, are kept by
+// image: the containers that say neither add nothing to its apps.
+func TestGroupImagesKeepsHowContainersNameTheImage(t *testing.T) {
+	images := GroupImages([]Container{
+		{Name: "app-web-2", ImageID: "sha256:1", Project: "app", Service: "web", ImageRef: "nginx:1.27"},
+		{Name: "app-web-1", ImageID: "sha256:1", Project: "app", Service: "web", ImageRef: "nginx:1.27"},
+		{Name: "app-admin", ImageID: "sha256:1", Project: "app", Service: "admin", ImageRef: "nginx:1.27"},
+		{Name: "other-1", ImageID: "sha256:1", Project: "other"},
+		{Name: "byhand", ImageID: "sha256:1", ImageRef: "nginx:latest"},
+	})
+	want := []Image{{ID: "sha256:1", Apps: []string{"app", "other"}, Loose: []string{"byhand"}, Uses: []Use{
+		{Owner: "app", Service: "admin", Ref: "nginx:1.27"},
+		{Owner: "app", Service: "web", Ref: "nginx:1.27"},
+		{Owner: "byhand", Ref: "nginx:latest"},
+	}}}
+	if !reflect.DeepEqual(images, want) {
+		t.Fatalf("%+v, want %+v", images, want)
+	}
+}
+
+func TestSameImagesWhateverTheirNames(t *testing.T) {
+	a := []Image{{ID: "sha256:1", Size: 10, Apps: []string{"app"}, Uses: []Use{{Owner: "app", Service: "web", Ref: "nginx:1.27"}}}}
+	if b := []Image{{ID: "sha256:1", Size: 10, Apps: []string{"app"}}}; !sameImages(a, b) {
+		t.Fatal("a name alone makes two inventories differ")
+	}
+	if b := []Image{{ID: "sha256:1", Size: 10, Apps: []string{"app", "other"}}}; sameImages(a, b) {
+		t.Fatal("another app on the image is no change")
+	}
+	if sameImages(a, nil) {
+		t.Fatal("an empty inventory is the same")
+	}
+}
+
+func TestIsID(t *testing.T) {
+	for ref, want := range map[string]bool{
+		"sha256:aa": true, "1a2b3c4d5e6f": true, "1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b": true,
+		"nginx:1.27": false, "redis": false, "ghcr.io/owner/app@sha256:aa": false, "deadbeef": false, "": false,
+	} {
+		if isID(ref) != want {
+			t.Errorf("isID(%q) = %v", ref, !want)
+		}
+	}
+}
+
 // What Docker 27 answers, cut to the fields that are read.
 func dockerStub(t *testing.T) *DockerSocket {
 	t.Helper()
@@ -48,8 +92,9 @@ func dockerStub(t *testing.T) *DockerSocket {
 			t.Errorf("stopped containers are not asked for: %s", r.URL)
 		}
 		_, _ = w.Write([]byte(`[
-		 {"Names":["/vaultwarden"],"ImageID":"sha256:aa","Labels":{"com.docker.compose.project":"vaultwarden"}},
-		 {"Names":["/byhand"],"ImageID":"sha256:bb","Labels":{}},
+		 {"Names":["/vaultwarden"],"Image":"vaultwarden/server:1.36.0","ImageID":"sha256:aa","Labels":{"com.docker.compose.project":"vaultwarden","com.docker.compose.service":"app"}},
+		 {"Names":["/byhand"],"Image":"1a2b3c4d5e6f","ImageID":"sha256:bb","Labels":{}},
+		 {"Names":["/vaultwarden-app-run-1"],"Image":"vaultwarden/server:1.36.0","ImageID":"sha256:aa","Labels":{"com.docker.compose.project":"vaultwarden","com.docker.compose.service":"app","com.docker.compose.oneoff":"True"}},
 		 {"Names":["/gone"],"ImageID":"sha256:cc","Labels":{"com.docker.compose.project":"gone"}}]`))
 	})
 	mux.HandleFunc("/images/sha256:aa/json", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"Size":310969164}`)) })
@@ -68,10 +113,13 @@ func TestDockerContainers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// the image of "gone" was removed since: its container is listed with no size
+	// the image of "gone" was removed since: its container is listed with no size;
+	// "byhand" was made from an id, which is no name to tell; neither is a container that
+	// "docker compose run" made for one command
 	want := []Container{
-		{Name: "vaultwarden", ImageID: "sha256:aa", Project: "vaultwarden", ImageSize: 310969164},
+		{Name: "vaultwarden", ImageID: "sha256:aa", Project: "vaultwarden", ImageSize: 310969164, Service: "app", ImageRef: "vaultwarden/server:1.36.0"},
 		{Name: "byhand", ImageID: "sha256:bb", ImageSize: 5},
+		{Name: "vaultwarden-app-run-1", ImageID: "sha256:aa", Project: "vaultwarden", ImageSize: 310969164},
 		{Name: "gone", ImageID: "sha256:cc", Project: "gone"},
 	}
 	if !reflect.DeepEqual(containers, want) {

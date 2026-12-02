@@ -269,6 +269,11 @@ components:
       properties:
         image_id:
           type: string
+        names:
+          type: array
+          description: how the app's containers name this image today, one entry per reference, those a service runs first; absent when none says, as a container made by hand from an id
+          items:
+            $ref: "#/components/schemas/ImageName"
         os_only:
           type: boolean
         skipped:
@@ -280,6 +285,18 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Finding"
+
+    ImageName:
+      type: object
+      properties:
+        image:
+          type: string
+          description: the image as the containers name it, as "linuxserver/jellyfin:10.9.11"; absent when they name an id (they were made from one, or their tag has since moved to another image)
+        services:
+          type: array
+          description: the compose services of the app that run the image under that name, sorted; absent for a container made by hand
+          items:
+            type: string
 
     Finding:
       type: object

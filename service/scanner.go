@@ -6,7 +6,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -124,6 +123,56 @@ func (s *Scanner) Snapshot() (State, []Image) {
 	return state, slices.Clone(s.state.Inventory)
 }
 
+// rename takes how the containers name their images today into the inventory of the last
+// pass, which stays that pass's in all else: its images, their apps, their loose containers.
+// A service that was renamed, or an inventory kept by a module that knew no names, must not
+// wait for a scan to be said. A container made by hand that is gone for now keeps the name
+// the pass knew it by: a job that comes and goes must not have the names written each time.
+// It is false when the names changed and a pass runs: the pass ends by writing its own
+// inventory over, and the names are to be taken again after it.
+func (s *Scanner) rename(listed []Image) bool {
+	s.loaded()
+	today := map[string]Image{}
+	for _, image := range listed {
+		today[image.ID] = image
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inventory, changed := slices.Clone(s.state.Inventory), false
+	for i, image := range inventory {
+		now, there := today[image.ID]
+		if !there {
+			continue // no container of it is left: the next pass forgets it
+		}
+		// a container made by hand since the pass is not of this inventory
+		uses := slices.DeleteFunc(slices.Clone(now.Uses), func(use Use) bool { return !image.uses(use.Owner) })
+		for _, kept := range image.Uses {
+			// no service: made by hand. One that is there says its name itself, or names an id now
+			if kept.Service == "" && !slices.Contains(now.Loose, kept.Owner) {
+				uses = append(uses, kept)
+			}
+		}
+		slices.SortFunc(uses, Use.compare)
+		if !slices.Equal(uses, image.Uses) {
+			inventory[i].Uses, changed = uses, true
+		}
+	}
+	if !changed {
+		return true
+	}
+	if s.running {
+		return false
+	}
+	// kept under the lock: a pass that began meanwhile would write the old names back
+	s.state.Inventory = inventory
+	if err := s.state.Save(s.Dir); err != nil {
+		logger.Error("the names of the images cannot be kept", zap.String("dir", s.Dir), zap.Error(err))
+	}
+
+	return true
+}
+
 // Pass scans every image once. It returns ErrRunning when a pass runs already, and nil
 // otherwise: what went wrong is kept as the state's LastError, beside the results.
 func (s *Scanner) Pass(ctx context.Context) error {
@@ -175,12 +224,12 @@ func (s *Scanner) begin() bool {
 
 // run is a pass that begin has claimed: of every image, or of the images of the app only.
 //
-// A pass of one app keeps the inventory of the last full pass: one that took the containers
-// listed now would have Follow miss the other apps installed meanwhile, whose images it does
-// not scan. When the containers run other images than in that inventory, the pass scans
-// everything instead, as Follow would. Only a full pass is the box's last run, and
-// only a failure replaces the full pass's LastError: one app scanned fine says nothing of
-// why the night stopped.
+// A pass of one app keeps the images of the last full pass, and only takes how the containers
+// name them now: one that took other images listed now would have Follow miss the other apps
+// installed meanwhile, whose images it does not scan. When the containers run other images
+// than in that inventory, the pass scans everything instead, as Follow would. Only a full
+// pass is the box's last run, and only a failure replaces the full pass's LastError: one app
+// scanned fine says nothing of why the night stopped.
 func (s *Scanner) run(ctx context.Context, only string) {
 	s.mu.Lock()
 	state := s.state
@@ -201,8 +250,12 @@ func (s *Scanner) run(ctx context.Context, only string) {
 	} else if listed, err := s.Docker.Containers(ctx); err != nil {
 		fail(err.Error())
 	} else {
-		if listed := GroupImages(listed); only == "" || !reflect.DeepEqual(listed, state.Inventory) {
+		// a box whose images or apps changed is scanned whole; how the containers name an image is no
+		// such change, and is kept as it is now
+		if listed := GroupImages(listed); only == "" || !sameImages(listed, state.Inventory) {
 			state.Inventory, only = listed, ""
+		} else {
+			state.Inventory = listed
 		}
 		s.scan(ctx, tmp, &state, only, fail)
 		forget(&state)
