@@ -307,3 +307,16 @@ func TestCompareRoutePassesTheRequestContext(t *testing.T) {
 		t.Fatalf("the context given to Compare is %v, want the request's, cancelled", got)
 	}
 }
+
+// The core's calls around an upgrade of the operating system: ready at once, and nothing to put back.
+func TestTheMaintenanceIsReadyAtOnce(t *testing.T) {
+	if code, _ := ask(t, noScans{}, http.MethodPost, "/v2/vuln_scan/maintenance/prepare"); code != http.StatusAccepted {
+		t.Errorf("prepare: %d", code)
+	}
+	if code, body := ask(t, noScans{}, http.MethodGet, "/v2/vuln_scan/maintenance/status"); code != http.StatusOK || !strings.Contains(body, `"state":"ready"`) {
+		t.Errorf("status: %d %s", code, body)
+	}
+	if code, _ := ask(t, noScans{}, http.MethodPost, "/v2/vuln_scan/maintenance/resume"); code != http.StatusOK {
+		t.Errorf("resume: %d", code)
+	}
+}

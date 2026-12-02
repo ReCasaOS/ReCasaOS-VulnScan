@@ -83,3 +83,19 @@ func (v *VulnScan) CompareImages(ctx echo.Context) error {
 
 	return ctx.JSON(http.StatusOK, codegen.CompareOK{Data: v.scans.Compare(ctx.Request().Context(), body.Current, body.Candidate)})
 }
+
+// The maintenance around an upgrade of the operating system, which the core asks for (the
+// manifest's os_upgrade). A scan that is cut short is made again the next night: the module is ready as soon as it is asked, the core
+// stops its unit, and starts it again afterwards.
+
+func (*VulnScan) PrepareMaintenance(ctx echo.Context) error {
+	return ctx.JSON(http.StatusAccepted, codegen.BaseResponse{})
+}
+
+func (*VulnScan) GetMaintenanceStatus(ctx echo.Context) error {
+	return ctx.JSON(http.StatusOK, codegen.MaintenanceStatus{State: "ready"})
+}
+
+func (*VulnScan) ResumeMaintenance(ctx echo.Context) error {
+	return ctx.JSON(http.StatusOK, codegen.BaseResponse{})
+}
