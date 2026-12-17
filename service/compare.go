@@ -21,6 +21,11 @@ type Comparison struct {
 	// Added are the critical vulnerabilities of the candidate that the current image does not
 	// have, by id, sorted.
 	Added []trivy.Finding
+	// Fixed and Remaining part the vulnerabilities of the current image, critical and high,
+	// by id, sorted: gone from the candidate, or still in it, be it without a fix or rated
+	// lower there. One that is in neither list is not known: the Java libraries when both scans
+	// left them out, the system packages when the candidate's scan says nothing of any.
+	Fixed, Remaining []string
 	// Reason is set when the verdict is unknown.
 	Reason string
 }
@@ -38,6 +43,17 @@ func critical(result ImageResult) []trivy.Finding {
 	slices.SortStableFunc(found, func(a, b trivy.Finding) int { return strings.Compare(a.ID, b.ID) })
 
 	return slices.CompactFunc(found, func(a, b trivy.Finding) bool { return a.ID == b.ID })
+}
+
+// idsIn is the vulnerabilities of a scan, each once, sorted.
+func idsIn(result ImageResult) []string {
+	found := make([]string, 0, len(result.Findings))
+	for _, f := range result.Findings {
+		found = append(found, f.ID)
+	}
+	slices.Sort(found)
+
+	return slices.Compact(found)
 }
 
 // Compare scans both images and says whether the candidate has more critical vulnerabilities
@@ -78,16 +94,18 @@ func (s *Scanner) compare(ctx context.Context, current, candidate string) Compar
 		return unknown(SkippedNoRoom)
 	}
 
-	cand, err := s.scanOne(ctx, candidate, false)
+	// everything Trivy knows of the candidate: a vulnerability that has no fix there, or a lower
+	// severity, is not gone
+	cand, listed, err := s.scanAndList(ctx, candidate, false, true)
 	if err != nil {
 		return unknown(err.Error())
 	}
-	cur, err := s.scanOne(ctx, current, cand.OSOnly)
+	cur, had, err := s.scanAndList(ctx, current, cand.OSOnly, false)
 	if err != nil {
 		return unknown(err.Error())
 	}
 	if cur.OSOnly && !cand.OSOnly {
-		if cand, err = s.scanOne(ctx, candidate, true); err != nil {
+		if cand, listed, err = s.scanAndList(ctx, candidate, true, true); err != nil {
 			return unknown(err.Error())
 		}
 	}
@@ -101,6 +119,16 @@ func (s *Scanner) compare(ctx context.Context, current, candidate string) Compar
 	for _, f := range now {
 		if !have[f.ID] {
 			got.Added = append(got.Added, f)
+		}
+	}
+	for _, id := range idsIn(cur) {
+		switch {
+		case listed.OS[id] || listed.Other[id]:
+			got.Remaining = append(got.Remaining, id)
+		case had.OS[id] && !listed.LooksAtOS:
+			// neither: see Comparison
+		default:
+			got.Fixed = append(got.Fixed, id)
 		}
 	}
 	if got.CandidateCritical > got.CurrentCritical {

@@ -26,7 +26,7 @@ func (noScans) Apps() []codegen.AppSummary { return []codegen.AppSummary{} }
 func (noScans) Start() bool                { return true }
 func (noScans) StartApp(string) error      { return nil }
 func (noScans) Compare(context.Context, string, string) codegen.Comparison {
-	return codegen.Comparison{Verdict: codegen.NotWorse, Added: []codegen.Finding{}}
+	return codegen.Comparison{Verdict: codegen.NotWorse, Added: []codegen.Finding{}, FixedIds: []string{}, RemainingIds: []string{}}
 }
 func (noScans) App(name string) (codegen.AppDetail, bool) {
 	return codegen.AppDetail{App: name, Images: []codegen.ImageFindings{}}, true
@@ -275,7 +275,7 @@ func TestCompareRouteRefusesEmptyBody(t *testing.T) {
 
 func TestCompareShape(t *testing.T) {
 	code, body := askWith(t, noScans{}, http.MethodPost, "/v2/vuln_scan/compare", compareBody)
-	want := `{"data":{"added":[],"candidate_critical":0,"current_critical":0,"reason":"","verdict":"not_worse"}}`
+	want := `{"data":{"added":[],"candidate_critical":0,"current_critical":0,"fixed_ids":[],"reason":"","remaining_ids":[],"verdict":"not_worse"}}`
 	if code != http.StatusOK || body != want {
 		t.Fatalf("%d %s\nwant %s", code, body, want)
 	}
@@ -288,7 +288,7 @@ type ctxStub struct {
 
 func (s ctxStub) Compare(ctx context.Context, _, _ string) codegen.Comparison {
 	*s.got = ctx
-	return codegen.Comparison{Verdict: codegen.NotWorse, Added: []codegen.Finding{}}
+	return codegen.Comparison{Verdict: codegen.NotWorse, Added: []codegen.Finding{}, FixedIds: []string{}, RemainingIds: []string{}}
 }
 
 // A caller who hangs up must stop the scan: the handler hands on the request's context.

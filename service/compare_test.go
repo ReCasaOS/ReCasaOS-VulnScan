@@ -41,6 +41,59 @@ func TestCompareFewerIsNotWorse(t *testing.T) {
 	}
 }
 
+// Every vulnerability of the current image, high ones too, is said gone or still there, once.
+func TestCompareFixedAndRemaining(t *testing.T) {
+	r := newRig(t)
+	r.reports["cur"] = report("HIGH H-1", "CRITICAL CVE-2", "CRITICAL CVE-1", "HIGH H-2", "CRITICAL CVE-2")
+	r.reports["cand"] = report("CRITICAL CVE-2", "HIGH H-2", "HIGH H-3")
+	got := r.Compare(context.Background(), "cur", "cand")
+
+	if !reflect.DeepEqual(got.Fixed, []string{"CVE-1", "H-1"}) || !reflect.DeepEqual(got.Remaining, []string{"CVE-2", "H-2"}) {
+		t.Fatalf("%+v", got)
+	}
+
+	// a scan that failed says neither
+	r.reports["cand"] = "!boom"
+	if got := r.Compare(context.Background(), "cur", "cand"); got.Verdict != VerdictUnknown || got.Fixed != nil || got.Remaining != nil {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// What has no fix in the candidate, or a lower severity, is still in it.
+func TestCompareWhatIsNotListedIsNotFixed(t *testing.T) {
+	r := newRig(t)
+	r.reports["cur"] = report("CRITICAL CVE-1", "CRITICAL CVE-2", "HIGH CVE-3")
+	r.reports["cand"] = `{"Results":[{"Vulnerabilities":[
+		{"VulnerabilityID":"CVE-1","PkgName":"a","Severity":"CRITICAL","Status":"affected"},
+		{"VulnerabilityID":"CVE-2","PkgName":"a","FixedVersion":"2","Severity":"MEDIUM","Status":"fixed"}]}]}`
+	got := r.Compare(context.Background(), "cur", "cand")
+
+	if !reflect.DeepEqual(got.Fixed, []string{"CVE-3"}) || !reflect.DeepEqual(got.Remaining, []string{"CVE-1", "CVE-2"}) || got.CandidateCritical != 0 {
+		t.Fatalf("%+v", got)
+	}
+	if !reflect.DeepEqual(r.every, []string{"cand"}) {
+		t.Fatalf("asked everything of %v", r.every)
+	}
+}
+
+// A candidate whose system packages Trivy says nothing of proves nothing of theirs.
+func TestCompareWithoutSystemPackagesSaysNothingOfThem(t *testing.T) {
+	r := newRig(t)
+	r.reports["cur"] = `{"Results":[
+		{"Class":"os-pkgs","Vulnerabilities":[{"VulnerabilityID":"CVE-1","PkgName":"a","FixedVersion":"2","Severity":"CRITICAL","Status":"fixed"}]},
+		{"Class":"lang-pkgs","Vulnerabilities":[{"VulnerabilityID":"CVE-2","PkgName":"b","FixedVersion":"2","Severity":"HIGH","Status":"fixed"}]}]}`
+	r.reports["cand"] = `{"Results":[{"Class":"lang-pkgs"}]}`
+	if got := r.Compare(context.Background(), "cur", "cand"); !reflect.DeepEqual(got.Fixed, []string{"CVE-2"}) || got.Remaining != nil {
+		t.Fatalf("%+v", got)
+	}
+
+	// looked at and clean: gone
+	r.reports["cand"] = `{"Results":[{"Class":"os-pkgs"}]}`
+	if got := r.Compare(context.Background(), "cur", "cand"); !reflect.DeepEqual(got.Fixed, []string{"CVE-1", "CVE-2"}) {
+		t.Fatalf("%+v", got)
+	}
+}
+
 func TestCompareSameCountOtherIDsIsNotWorse(t *testing.T) {
 	r := newRig(t)
 	r.reports["cur"], r.reports["cand"] = report("CRITICAL CVE-1", "CRITICAL CVE-2"), report("CRITICAL CVE-4", "CRITICAL CVE-3")

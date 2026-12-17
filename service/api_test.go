@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -165,6 +166,9 @@ func TestAPICompareSpeaksTheAPIsWords(t *testing.T) {
 	}
 	// no finding is an empty list, not null: the caller reads its length
 	if got := newAPI(r).Compare(context.Background(), "cand", "cur"); got.Verdict != "not_worse" || got.Added == nil {
+		t.Fatalf("%+v", got)
+	}
+	if got.FixedIds == nil || len(got.FixedIds) != 0 || !reflect.DeepEqual(got.RemainingIds, []string{"CVE-1"}) {
 		t.Fatalf("%+v", got)
 	}
 }

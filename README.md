@@ -6,7 +6,8 @@ every night at 05:30, once right after it is installed, when an app is installed
 
 It keeps the critical and high vulnerabilities that have a fix. The dashboard puts a badge on
 an app, and the box sends an alert, in one case only: a critical vulnerability in an app for
-which an update is offered. That is when there is something to do.
+which an update is offered. That is when there is something to do; whether that update fixes it
+is known only once its image is compared.
 
 ## What it needs
 
@@ -23,7 +24,7 @@ database is another 1.5 GB); the app's window says so.
 Under `/v2/vuln_scan`, for the administrator only: `GET /status`, `GET /apps`,
 `GET /apps/{app}`, `POST /scan`, `POST /apps/{app}/scan` (that app's images only),
 `POST /compare` (whether an update's image has more critical vulnerabilities than the
-running one). See `api/vuln_scan/openapi.yaml`.
+running one, and which of the running one's it fixes). See `api/vuln_scan/openapi.yaml`.
 
 One event on the message bus, source `vuln-scan`: `vuln:found`, with `apps` and `count`.
 
