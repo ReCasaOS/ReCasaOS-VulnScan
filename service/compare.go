@@ -22,8 +22,9 @@ type Comparison struct {
 	// have, by id, sorted.
 	Added []trivy.Finding
 	// Fixed and Remaining part the vulnerabilities of the current image, critical and high,
-	// by id, sorted: gone from the candidate, or still in it. One that is in neither list was
-	// not looked for (the Java libraries, when both scans left them out).
+	// by id, sorted: gone from the candidate, or still in it, be it without a fix or rated
+	// lower there. One that is in neither list is not known: the Java libraries when both scans
+	// left them out, the system packages when the candidate's scan says nothing of any.
 	Fixed, Remaining []string
 	// Reason is set when the verdict is unknown.
 	Reason string
@@ -93,16 +94,18 @@ func (s *Scanner) compare(ctx context.Context, current, candidate string) Compar
 		return unknown(SkippedNoRoom)
 	}
 
-	cand, err := s.scanOne(ctx, candidate, false)
+	// everything Trivy knows of the candidate: a vulnerability that has no fix there, or a lower
+	// severity, is not gone
+	cand, listed, err := s.scanAndList(ctx, candidate, false, true)
 	if err != nil {
 		return unknown(err.Error())
 	}
-	cur, err := s.scanOne(ctx, current, cand.OSOnly)
+	cur, had, err := s.scanAndList(ctx, current, cand.OSOnly, false)
 	if err != nil {
 		return unknown(err.Error())
 	}
 	if cur.OSOnly && !cand.OSOnly {
-		if cand, err = s.scanOne(ctx, candidate, true); err != nil {
+		if cand, listed, err = s.scanAndList(ctx, candidate, true, true); err != nil {
 			return unknown(err.Error())
 		}
 	}
@@ -118,11 +121,13 @@ func (s *Scanner) compare(ctx context.Context, current, candidate string) Compar
 			got.Added = append(got.Added, f)
 		}
 	}
-	left := idsIn(cand)
 	for _, id := range idsIn(cur) {
-		if _, still := slices.BinarySearch(left, id); still {
+		switch {
+		case listed.OS[id] || listed.Other[id]:
 			got.Remaining = append(got.Remaining, id)
-		} else {
+		case had.OS[id] && !listed.LooksAtOS:
+			// neither: see Comparison
+		default:
 			got.Fixed = append(got.Fixed, id)
 		}
 	}

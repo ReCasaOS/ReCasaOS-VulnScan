@@ -72,7 +72,7 @@ type LazyTrivy struct {
 	MemoryHigh string
 }
 
-func (l LazyTrivy) Scan(ctx context.Context, image string, osOnly bool) ([]byte, error) {
+func (l LazyTrivy) Scan(ctx context.Context, image string, osOnly, every bool) ([]byte, error) {
 	dir, err := l.Work.Dir(ctx)
 	if err != nil {
 		return nil, err
@@ -84,7 +84,7 @@ func (l LazyTrivy) Scan(ctx context.Context, image string, osOnly bool) ([]byte,
 		}
 	}
 
-	return trivy.Runner{Bin: l.Bin, CacheDir: cache, TempDir: tmp, Timeout: l.Timeout, MemoryHigh: l.MemoryHigh}.Scan(ctx, image, osOnly)
+	return trivy.Runner{Bin: l.Bin, CacheDir: cache, TempDir: tmp, Timeout: l.Timeout, MemoryHigh: l.MemoryHigh}.Scan(ctx, image, osOnly, every)
 }
 
 // DBUpdatedAt is the date of the vulnerability database; zero while there is none, or no

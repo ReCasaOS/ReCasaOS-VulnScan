@@ -21,16 +21,20 @@ const maxReport = 64 << 20
 // scan asks nothing of the network, and only the vulnerability database is ever downloaded
 // (never the Java one: 1.5 GB). osOnly leaves the language libraries out, for an image whose
 // JAR files Trivy refuses to read without the Java database. Nil for a name Trivy would read
-// as an option.
-func Args(image, cacheDir string, osOnly bool) []string {
+// as an option. The report holds the critical and high vulnerabilities that have a fix; with
+// every, all it knows, which Parse reduces to the same.
+func Args(image, cacheDir string, osOnly, every bool) []string {
 	if image == "" || strings.HasPrefix(image, "-") {
 		return nil
 	}
 
 	args := []string{
-		"image", "--image-src", "docker", "--scanners", "vuln", "--severity", Critical + "," + High, "--ignore-unfixed",
+		"image", "--image-src", "docker", "--scanners", "vuln",
 		"--format", "json", "--parallel", "1", "--skip-java-db-update", "--offline-scan", "--disable-telemetry",
 		"--skip-version-check", "--timeout", "15m", "--cache-dir", cacheDir,
+	}
+	if !every {
+		args = append(args, "--severity", Critical+","+High, "--ignore-unfixed")
 	}
 	if osOnly {
 		args = append(args, "--pkg-types", "os")
@@ -82,8 +86,8 @@ func scopeArgs(bin string, args []string, memoryHigh string) []string {
 
 // Scan returns the JSON report of one image. The error of a scan that failed ends with
 // Trivy's last words.
-func (r Runner) Scan(ctx context.Context, image string, osOnly bool) ([]byte, error) {
-	args := Args(image, r.CacheDir, osOnly)
+func (r Runner) Scan(ctx context.Context, image string, osOnly, every bool) ([]byte, error) {
+	args := Args(image, r.CacheDir, osOnly, every)
 	if args == nil {
 		return nil, fmt.Errorf("%q is not an image to scan", image)
 	}

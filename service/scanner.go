@@ -42,7 +42,7 @@ const (
 )
 
 type imageScanner interface {
-	Scan(ctx context.Context, image string, osOnly bool) ([]byte, error)
+	Scan(ctx context.Context, image string, osOnly, every bool) ([]byte, error)
 	DBUpdatedAt() (time.Time, error)
 }
 
@@ -379,8 +379,15 @@ func (s *Scanner) scan(ctx context.Context, tmp string, state *State, only strin
 }
 
 func (s *Scanner) scanOne(ctx context.Context, image string, osOnly bool) (ImageResult, error) {
+	result, _, err := s.scanAndList(ctx, image, osOnly, false)
+	return result, err
+}
+
+// scanAndList is scanOne, with the vulnerabilities the report names: all that Trivy knows of
+// the image with every, those of the result without.
+func (s *Scanner) scanAndList(ctx context.Context, image string, osOnly, every bool) (ImageResult, trivy.Listed, error) {
 	run := func(osOnly bool) (data []byte, err error) {
-		err = s.withTrivy(ctx, func() (err error) { data, err = s.Trivy.Scan(ctx, image, osOnly); return })
+		err = s.withTrivy(ctx, func() (err error) { data, err = s.Trivy.Scan(ctx, image, osOnly, every); return })
 		return data, err
 	}
 	data, err := run(osOnly)
@@ -389,16 +396,20 @@ func (s *Scanner) scanOne(ctx context.Context, image string, osOnly bool) (Image
 		data, err = run(true)
 	}
 	if err != nil {
-		return ImageResult{}, err
+		return ImageResult{}, trivy.Listed{}, err
 	}
 
 	findings, err := trivy.Parse(data)
+	var listed trivy.Listed
+	if err == nil {
+		listed, err = trivy.List(data)
+	}
 	if err != nil {
-		return ImageResult{}, errors.New("trivy's report cannot be read: " + err.Error())
+		return ImageResult{}, trivy.Listed{}, errors.New("trivy's report cannot be read: " + err.Error())
 	}
 	db, _ := s.Trivy.DBUpdatedAt() // read after the scan: Trivy refreshes its database in it
 
-	return ImageResult{ScannedAt: s.Now(), DB: db, Findings: findings, OSOnly: osOnly}, nil
+	return ImageResult{ScannedAt: s.Now(), DB: db, Findings: findings, OSOnly: osOnly}, listed, nil
 }
 
 // forget drops the images that are no longer on the box and what was told of apps that are

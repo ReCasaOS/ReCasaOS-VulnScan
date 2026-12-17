@@ -240,7 +240,7 @@ components:
             type: string
         remaining_ids:
           type: array
-          description: the vulnerabilities of the current image, critical and high, that the candidate still has. One in neither list was not looked for.
+          description: the vulnerabilities of the current image, critical and high, that the candidate still has, be it without a fix or rated lower there. One in neither list is not known.
           items:
             type: string
         reason:
