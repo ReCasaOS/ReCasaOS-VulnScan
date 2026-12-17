@@ -4,7 +4,7 @@ info:
   title: ReCasaOS Vulnerability Scan API
   version: v2
   description: |
-    Scans the images of the box's containers for known vulnerabilities with Trivy, every night and on demand, and says which apps have a critical one that an update of the app would fix.
+    Scans the images of the box's containers for known vulnerabilities with Trivy, every night and on demand, and says which apps have a critical one while an update of the app is offered. Whether that update fixes it is what `/compare` tells.
 
     Every route is for the administrator and the box's own services.
 
@@ -219,7 +219,7 @@ components:
 
     Comparison:
       type: object
-      required: [verdict, current_critical, candidate_critical, added, reason]
+      required: [verdict, current_critical, candidate_critical, added, fixed_ids, remaining_ids, reason]
       properties:
         verdict:
           type: string
@@ -233,6 +233,16 @@ components:
           description: the critical vulnerabilities of the candidate that the current image does not have
           items:
             $ref: "#/components/schemas/Finding"
+        fixed_ids:
+          type: array
+          description: the vulnerabilities of the current image, critical and high, that the candidate no longer has
+          items:
+            type: string
+        remaining_ids:
+          type: array
+          description: the vulnerabilities of the current image, critical and high, that the candidate still has. One in neither list was not looked for.
+          items:
+            type: string
         reason:
           type: string
           description: why the verdict is unknown; empty otherwise

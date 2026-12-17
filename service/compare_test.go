@@ -41,6 +41,24 @@ func TestCompareFewerIsNotWorse(t *testing.T) {
 	}
 }
 
+// Every vulnerability of the current image, high ones too, is said gone or still there, once.
+func TestCompareFixedAndRemaining(t *testing.T) {
+	r := newRig(t)
+	r.reports["cur"] = report("HIGH H-1", "CRITICAL CVE-2", "CRITICAL CVE-1", "HIGH H-2", "CRITICAL CVE-2")
+	r.reports["cand"] = report("CRITICAL CVE-2", "HIGH H-2", "HIGH H-3")
+	got := r.Compare(context.Background(), "cur", "cand")
+
+	if !reflect.DeepEqual(got.Fixed, []string{"CVE-1", "H-1"}) || !reflect.DeepEqual(got.Remaining, []string{"CVE-2", "H-2"}) {
+		t.Fatalf("%+v", got)
+	}
+
+	// a scan that failed says neither
+	r.reports["cand"] = "!boom"
+	if got := r.Compare(context.Background(), "cur", "cand"); got.Verdict != VerdictUnknown || got.Fixed != nil || got.Remaining != nil {
+		t.Fatalf("%+v", got)
+	}
+}
+
 func TestCompareSameCountOtherIDsIsNotWorse(t *testing.T) {
 	r := newRig(t)
 	r.reports["cur"], r.reports["cand"] = report("CRITICAL CVE-1", "CRITICAL CVE-2"), report("CRITICAL CVE-4", "CRITICAL CVE-3")

@@ -21,6 +21,10 @@ type Comparison struct {
 	// Added are the critical vulnerabilities of the candidate that the current image does not
 	// have, by id, sorted.
 	Added []trivy.Finding
+	// Fixed and Remaining part the vulnerabilities of the current image, critical and high,
+	// by id, sorted: gone from the candidate, or still in it. One that is in neither list was
+	// not looked for (the Java libraries, when both scans left them out).
+	Fixed, Remaining []string
 	// Reason is set when the verdict is unknown.
 	Reason string
 }
@@ -38,6 +42,17 @@ func critical(result ImageResult) []trivy.Finding {
 	slices.SortStableFunc(found, func(a, b trivy.Finding) int { return strings.Compare(a.ID, b.ID) })
 
 	return slices.CompactFunc(found, func(a, b trivy.Finding) bool { return a.ID == b.ID })
+}
+
+// idsIn is the vulnerabilities of a scan, each once, sorted.
+func idsIn(result ImageResult) []string {
+	found := make([]string, 0, len(result.Findings))
+	for _, f := range result.Findings {
+		found = append(found, f.ID)
+	}
+	slices.Sort(found)
+
+	return slices.Compact(found)
 }
 
 // Compare scans both images and says whether the candidate has more critical vulnerabilities
@@ -101,6 +116,14 @@ func (s *Scanner) compare(ctx context.Context, current, candidate string) Compar
 	for _, f := range now {
 		if !have[f.ID] {
 			got.Added = append(got.Added, f)
+		}
+	}
+	left := idsIn(cand)
+	for _, id := range idsIn(cur) {
+		if _, still := slices.BinarySearch(left, id); still {
+			got.Remaining = append(got.Remaining, id)
+		} else {
+			got.Fixed = append(got.Fixed, id)
 		}
 	}
 	if got.CandidateCritical > got.CurrentCritical {

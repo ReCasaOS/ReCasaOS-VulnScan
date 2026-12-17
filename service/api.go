@@ -155,6 +155,7 @@ func (a *API) Compare(ctx context.Context, current, candidate string) codegen.Co
 	return codegen.Comparison{
 		Verdict: codegen.ComparisonVerdict(c.Verdict), CurrentCritical: c.CurrentCritical,
 		CandidateCritical: c.CandidateCritical, Added: added, Reason: c.Reason,
+		FixedIds: append([]string{}, c.Fixed...), RemainingIds: append([]string{}, c.Remaining...),
 	}
 }
 
