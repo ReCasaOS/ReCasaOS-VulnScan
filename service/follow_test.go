@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -355,5 +356,42 @@ func TestDockerChangesTellsEachContainerMadeOrRemoved(t *testing.T) {
 	}
 	if want := `/events?{"type":["container"],"event":["create","destroy"]}`; query != want {
 		t.Errorf("asked %s, want %s", query, want)
+	}
+}
+
+// Podman's compatible API names a removed container "remove"; both engines' streams are read,
+// and the end of either is the end of both.
+func TestEnginesChangesFollowBoth(t *testing.T) {
+	stub := func(event string, query *string) *DockerSocket {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			*query = r.URL.Query().Get("filters")
+			w.Write([]byte(`{"Type":"container","Action":"` + event + `"}` + "\n"))
+			if event == "destroy" {
+				<-r.Context().Done() // Docker's stream stays open: Podman's end must stop it
+			}
+		}))
+		t.Cleanup(server.Close)
+		socket := NewDockerSocket("unused")
+		socket.base, socket.stream = server.URL, server.Client()
+		return socket
+	}
+	var dockerQuery, podmanQuery string
+	docker, podman := stub("destroy", &dockerQuery), stub("remove", &podmanQuery)
+	podman.podman = true
+
+	var mu sync.Mutex
+	count := 0
+	engines := Engines{DockerSocket: docker, Podman: podman, Here: func() bool { return true }}
+	if err := engines.Changes(context.Background(), func() { mu.Lock(); count++; mu.Unlock() }); err == nil {
+		t.Error("a stream that ended is an error: the caller asks again")
+	}
+	if count < 1 {
+		t.Errorf("told %d times, want Podman's change at least", count)
+	}
+	if want := `{"type":["container"],"event":["create","remove"]}`; podmanQuery != want {
+		t.Errorf("Podman asked %s, want %s", podmanQuery, want)
+	}
+	if want := `{"type":["container"],"event":["create","destroy"]}`; dockerQuery != want {
+		t.Errorf("Docker asked %s, want %s", dockerQuery, want)
 	}
 }

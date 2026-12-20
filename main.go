@@ -41,7 +41,11 @@ var (
 	_confSample string
 )
 
-const dockerSocket = "/var/run/docker.sock"
+const (
+	dockerSocket = "/var/run/docker.sock"
+	// podmanSocket is where AppManagement finds Podman, for the apps it installs there.
+	podmanSocket = "/run/podman/podman.sock"
+)
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -72,7 +76,10 @@ func main() {
 		logger.Error("error when trying to register the event type - the alerts of the scans will not be discoverable", zap.Error(err))
 	}
 
-	docker := service.NewDockerSocket(dockerSocket)
+	docker := service.Engines{
+		DockerSocket: service.NewDockerSocket(dockerSocket), Podman: service.NewPodmanSocket(podmanSocket),
+		Here: func() bool { return service.PodmanHere(podmanSocket, dockerSocket) },
+	}
 	scanner, runner := newScanner(events, docker)
 	api := &service.API{Scanner: scanner, DB: runner.DBUpdatedAt, Ctx: ctx}
 
@@ -181,12 +188,19 @@ func main() {
 	<-listing
 }
 
-// newScanner wires the scanner to the box: Docker's socket, the Trivy the archive ships, and
-// app-management. The work folder (Trivy's cache and its temporary copies) is the one the
-// configuration names, or one beside Docker's data; a pass that cannot find it scans nothing.
-func newScanner(events service.Events, docker *service.DockerSocket) (*service.Scanner, service.LazyTrivy) {
-	work := &service.Workspace{Fixed: config.AppInfo.WorkPath, Docker: docker}
-	scanner := service.LazyTrivy{Bin: config.AppInfo.TrivyPath, Timeout: 20 * time.Minute, Work: work, MemoryHigh: "1536M"}
+// newScanner wires the scanner to the box: Docker's socket and Podman's, the Trivy the archive
+// ships, and app-management. The work folder (Trivy's cache and its temporary copies) is the
+// one the configuration names, or one beside Docker's data; a pass that cannot find it scans
+// nothing.
+func newScanner(events service.Events, docker service.Engines) (*service.Scanner, service.LazyTrivy) {
+	work := &service.Workspace{Fixed: config.AppInfo.WorkPath, Docker: docker.DockerSocket}
+	podman := func() string {
+		if docker.Here() {
+			return podmanSocket
+		}
+		return ""
+	}
+	scanner := service.LazyTrivy{Bin: config.AppInfo.TrivyPath, Timeout: 20 * time.Minute, Work: work, MemoryHigh: "1536M", Podman: podman}
 	appManagement := service.AppManagement{RuntimePath: config.CommonInfo.RuntimePath}
 
 	return &service.Scanner{

@@ -12,7 +12,7 @@ import (
 )
 
 func TestArgs(t *testing.T) {
-	args := Args("sha256:abc", "/work/cache", false)
+	args := Args("sha256:abc", "/work/cache", false, "")
 	for _, pair := range [][2]string{
 		{"--severity", "CRITICAL,HIGH"}, {"--parallel", "1"}, {"--image-src", "docker"}, {"--scanners", "vuln"},
 		{"--format", "json"}, {"--cache-dir", "/work/cache"}, {"--timeout", "15m"},
@@ -32,10 +32,27 @@ func TestArgs(t *testing.T) {
 	if slices.Contains(args, "--pkg-types") {
 		t.Errorf("%v: --pkg-types without osOnly", args)
 	}
+	if slices.Contains(args, "--podman-host") {
+		t.Errorf("%v: Podman asked on a box without it", args)
+	}
+}
+
+// On a box with Podman an image Docker does not have is read from Podman's socket, by its path.
+func TestArgsPodman(t *testing.T) {
+	args := Args("sha256:abc", "/work/cache", false, "/run/podman/podman.sock")
+	if i := slices.Index(args, "--image-src"); i < 0 || args[i+1] != "docker,podman" {
+		t.Errorf("%v: want --image-src docker,podman", args)
+	}
+	if i := slices.Index(args, "--podman-host"); i < 0 || args[i+1] != "/run/podman/podman.sock" {
+		t.Errorf("%v: want --podman-host /run/podman/podman.sock", args)
+	}
+	if args[len(args)-1] != "sha256:abc" {
+		t.Errorf("%v: want the image last", args)
+	}
 }
 
 func TestArgsOSOnly(t *testing.T) {
-	args := Args("sha256:abc", "/work/cache", true)
+	args := Args("sha256:abc", "/work/cache", true, "")
 	if i := slices.Index(args, "--pkg-types"); i < 0 || args[i+1] != "os" {
 		t.Errorf("%v: want --pkg-types os", args)
 	}
@@ -44,7 +61,7 @@ func TestArgsOSOnly(t *testing.T) {
 // An image whose name starts with a dash would be read by Trivy as an option.
 func TestArgsRefusesAnOption(t *testing.T) {
 	for _, image := range []string{"-o/etc/passwd", "--config=x", ""} {
-		if args := Args(image, "/work/cache", false); args != nil {
+		if args := Args(image, "/work/cache", false, ""); args != nil {
 			t.Errorf("%q: %v, want nil", image, args)
 		}
 	}

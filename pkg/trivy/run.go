@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -17,12 +18,13 @@ import (
 // maxReport bounds what is read of a report: the largest seen on a real box is under 1 MiB.
 const maxReport = 64 << 20
 
-// Args is the command line of one scan. The image is read from the Docker daemon alone, the
-// scan asks nothing of the network, and only the vulnerability database is ever downloaded
+// Args is the command line of one scan. The image is read from the Docker daemon, then from
+// Podman's when podman names its socket (an app installed on Podman), the scan asks nothing of
+// the network, and only the vulnerability database is ever downloaded
 // (never the Java one: 1.5 GB). osOnly leaves the language libraries out, for an image whose
 // JAR files Trivy refuses to read without the Java database. Nil for a name Trivy would read
 // as an option.
-func Args(image, cacheDir string, osOnly bool) []string {
+func Args(image, cacheDir string, osOnly bool, podman string) []string {
 	if image == "" || strings.HasPrefix(image, "-") {
 		return nil
 	}
@@ -34,6 +36,12 @@ func Args(image, cacheDir string, osOnly bool) []string {
 	}
 	if osOnly {
 		args = append(args, "--pkg-types", "os")
+	}
+	// Trivy tries the sources in turn: an image Docker does not have is asked of Podman. A path,
+	// not a unix:// address: Trivy 0.76 stats it.
+	if podman != "" {
+		args[slices.Index(args, "--image-src")+1] = "docker,podman"
+		args = append(args, "--podman-host", podman)
 	}
 
 	return append(args, image)
@@ -56,6 +64,9 @@ type Runner struct {
 	// service's: a scan of a large image under the service's 512M throttled the API with it until
 	// it stopped answering (2026-11-24, 50 minutes, the dashboard lost its Security card).
 	MemoryHigh string
+	// PodmanSocket is Podman's socket, where an image Docker does not have is looked for; empty
+	// on a box without Podman.
+	PodmanSocket string
 }
 
 // scoped is the command line that runs bin in a scope of its own, or bin itself where there
@@ -83,7 +94,7 @@ func scopeArgs(bin string, args []string, memoryHigh string) []string {
 // Scan returns the JSON report of one image. The error of a scan that failed ends with
 // Trivy's last words.
 func (r Runner) Scan(ctx context.Context, image string, osOnly bool) ([]byte, error) {
-	args := Args(image, r.CacheDir, osOnly)
+	args := Args(image, r.CacheDir, osOnly, r.PodmanSocket)
 	if args == nil {
 		return nil, fmt.Errorf("%q is not an image to scan", image)
 	}
