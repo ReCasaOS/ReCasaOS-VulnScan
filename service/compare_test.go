@@ -140,6 +140,20 @@ func TestCompareCurrentFallsBack(t *testing.T) {
 	}
 }
 
+// What the full scan of the candidate found stays found when it is scanned again in the current one's mode.
+func TestCompareCurrentFallsBackKeepsWhatTheCandidateHas(t *testing.T) {
+	r := newRig(t)
+	r.reports["cur"] = "!Unable to initialize the Java DB: Java DB update failed"
+	r.reports["cur os"] = `{"Results":[{"Class":"os-pkgs","Vulnerabilities":[{"VulnerabilityID":"CVE-X","PkgName":"a","FixedVersion":"2","Severity":"CRITICAL","Status":"fixed"}]}]}`
+	r.reports["cand"] = `{"Results":[{"Class":"os-pkgs"},{"Class":"lang-pkgs","Vulnerabilities":[{"VulnerabilityID":"CVE-X","PkgName":"b","FixedVersion":"2","Severity":"CRITICAL","Status":"fixed"}]}]}`
+	r.reports["cand os"] = `{"Results":[{"Class":"os-pkgs"}]}`
+	got := r.Compare(context.Background(), "cur", "cand")
+
+	if !reflect.DeepEqual(got.Remaining, []string{"CVE-X"}) || len(got.Fixed) != 0 {
+		t.Fatalf("scans %v, %+v", r.scans, got)
+	}
+}
+
 func TestCompareUnknownOnFailure(t *testing.T) {
 	r := newRig(t)
 	r.reports["cur"], r.reports["cand"] = report(), "!boom"

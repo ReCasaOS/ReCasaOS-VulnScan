@@ -105,7 +105,8 @@ func (s *Scanner) compare(ctx context.Context, current, candidate string) Compar
 		return unknown(err.Error())
 	}
 	if cur.OSOnly && !cand.OSOnly {
-		if cand, listed, err = s.scanAndList(ctx, candidate, true, true); err != nil {
+		// counts in the current one's mode; what the full scan found is still there
+		if cand, _, err = s.scanAndList(ctx, candidate, true, true); err != nil {
 			return unknown(err.Error())
 		}
 	}
