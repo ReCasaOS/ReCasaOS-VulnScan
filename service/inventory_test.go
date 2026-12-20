@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -184,7 +185,7 @@ func TestEnginesListBoth(t *testing.T) {
 	if len(containers) != 5 {
 		t.Fatalf("%d containers, want Docker's 4 and Podman's 1: %+v", len(containers), containers)
 	}
-	want := Container{Name: "immich", ImageID: "sha256:dd", Project: "immich", Service: "server", ImageRef: "ghcr.io/immich-app/immich-server:v2", ImageSize: 7}
+	want := Container{Name: "immich", ImageID: "sha256:dd", Project: "immich", Service: "server", ImageRef: "ghcr.io/immich-app/immich-server:v2", ImageSize: 7, Engine: EnginePodman}
 	if containers[4] != want {
 		t.Fatalf("%+v, want %+v", containers[4], want)
 	}
@@ -211,12 +212,28 @@ func TestEnginesWithoutPodman(t *testing.T) {
 	}
 }
 
-// A Podman that does not answer fails the listing: a pass on Docker's half would forget the
-// results of Podman's apps.
+// A Podman that does not answer does not hold Docker's apps: they are listed, and the error
+// says Podman's are missing.
 func TestEnginesPodmanDown(t *testing.T) {
 	engines := Engines{DockerSocket: dockerStub(t), Podman: podmanStub(t, false), Here: here(true)}
-	if containers, err := engines.Containers(context.Background()); err == nil || !strings.Contains(err.Error(), "podman") {
-		t.Fatalf("%+v, err %v: want Podman's error", containers, err)
+	containers, err := engines.Containers(context.Background())
+	if !errors.Is(err, ErrPodmanDown) || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("err %v: want ErrPodmanDown with Podman's answer", err)
+	}
+	if len(containers) != 4 {
+		t.Fatalf("%d containers, want Docker's 4", len(containers))
+	}
+}
+
+// Podman's containers say so; an image both engines run is Docker's.
+func TestGroupImagesEngine(t *testing.T) {
+	images := GroupImages([]Container{
+		{Name: "p-1", ImageID: "sha256:1", Project: "p", Engine: EnginePodman},
+		{Name: "d-1", ImageID: "sha256:2", Project: "d"},
+		{Name: "p-2", ImageID: "sha256:2", Project: "p", Engine: EnginePodman},
+	})
+	if images[0].Engine != EnginePodman || images[1].Engine != "" {
+		t.Fatalf("%+v", images)
 	}
 }
 

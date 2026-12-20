@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -28,7 +29,17 @@ type Container struct {
 	ImageRef string
 	// ImageSize is 0 when the image is gone.
 	ImageSize int64
+	// Engine is EnginePodman for a container of Podman, empty for Docker's.
+	Engine string
 }
+
+// EnginePodman names Podman's containers and images; Docker's name none, so that what a box
+// without Podman keeps is what it kept before.
+const EnginePodman = "podman"
+
+// ErrPodmanDown is the listing of Docker's containers alone: Podman is on the box and did not
+// answer.
+var ErrPodmanDown = errors.New("podman does not answer: its apps keep their last results")
 
 // Image is one image to scan, and who uses it.
 type Image struct {
@@ -41,6 +52,11 @@ type Image struct {
 	// Uses says how the containers of this image name it, and as which service: what a person
 	// knows the image by. Only the containers that say either are kept.
 	Uses []Use `json:",omitempty"`
+	// Engine is EnginePodman for an image only Podman's containers use; empty for Docker's.
+	Engine string `json:",omitempty"`
+
+	// stale: Podman did not answer, and the image is the last pass's, kept unscanned.
+	stale bool
 }
 
 // Use is how one container names its image.
@@ -82,8 +98,11 @@ func GroupImages(containers []Container) []Image {
 	for _, c := range containers {
 		image := byID[c.ImageID]
 		if image == nil {
-			image = &Image{ID: c.ImageID, Size: c.ImageSize}
+			image = &Image{ID: c.ImageID, Size: c.ImageSize, Engine: c.Engine}
 			byID[c.ImageID] = image
+		}
+		if c.Engine == "" {
+			image.Engine = "" // an image both engines have is read from Docker (trivy.Args)
 		}
 		owner := c.Project
 		if c.Project != "" {
@@ -219,9 +238,13 @@ func (d *DockerSocket) Containers(ctx context.Context) ([]Container, error) {
 		if l.Labels["com.docker.compose.oneoff"] == "True" {
 			service, ref = "", ""
 		}
+		engine := ""
+		if d.podman {
+			engine = EnginePodman
+		}
 		containers = append(containers, Container{
 			Name: name, ImageID: l.ImageID, Project: l.Labels["com.docker.compose.project"], ImageSize: sizes[l.ImageID],
-			Service: service, ImageRef: ref,
+			Service: service, ImageRef: ref, Engine: engine,
 		})
 	}
 
@@ -310,9 +333,9 @@ func (e Engines) podman() *DockerSocket {
 	return e.Podman
 }
 
-// Containers lists the containers of both engines. A Podman that does not answer fails the
-// listing, as Docker would: a pass on Docker's half would forget the results of Podman's apps
-// and tell their vulnerabilities again when it answers.
+// Containers lists the containers of both engines. A Podman that does not answer does not hold
+// Docker's apps, as in AppManagement: Docker's containers are given, with ErrPodmanDown, and
+// the scanner keeps what it knew of Podman's (Scanner.images).
 func (e Engines) Containers(ctx context.Context) ([]Container, error) {
 	containers, err := e.DockerSocket.Containers(ctx)
 	podman := e.podman()
@@ -323,7 +346,8 @@ func (e Engines) Containers(ctx context.Context) ([]Container, error) {
 	defer cancel()
 	more, err := podman.Containers(ctx)
 	if err != nil {
-		return nil, err
+		// not logged: the pass keeps it as its last error, and Follow asks every few seconds
+		return containers, fmt.Errorf("%w (%w)", ErrPodmanDown, err)
 	}
 
 	return append(containers, more...), nil

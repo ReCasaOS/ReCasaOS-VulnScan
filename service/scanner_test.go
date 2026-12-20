@@ -953,3 +953,76 @@ func TestStartAppLastError(t *testing.T) {
 		t.Fatalf("error %q, want the failure of the app's scan", state.LastError)
 	}
 }
+
+func onPodman(c Container) Container { c.Engine = EnginePodman; return c }
+
+// While Podman does not answer, Docker's apps are still scanned, and Podman's keep their last
+// results and what was told of them: nothing is forgotten, nothing told again. When it answers,
+// its findings that did not change are not told again either.
+func TestPassPodmanDownKeepsItsApps(t *testing.T) {
+	r := newRig(t)
+	docker, podman := app("a", "sha256:1"), onPodman(app("p", "sha256:2"))
+	r.containers = []Container{docker, podman}
+	r.reports["sha256:1"] = report("CRITICAL CVE-1")
+	r.reports["sha256:2"] = report("CRITICAL CVE-2")
+	r.updates["a"], r.updates["p"] = true, true
+	r.pass()
+	before, _ := r.Snapshot()
+	if want := []map[string]string{{"apps": "a, p", "count": "2"}}; !reflect.DeepEqual(r.published, want) {
+		t.Fatalf("published %v, want %v", r.published, want)
+	}
+
+	// Podman down; Docker's app has a new vulnerability
+	r.containers, r.dockerErr = []Container{docker}, fmt.Errorf("%w (connection refused)", ErrPodmanDown)
+	r.reports["sha256:1"] = report("CRITICAL CVE-1", "CRITICAL CVE-3")
+	r.scans = nil
+	if _, changed := r.appsChanged(context.Background()); changed {
+		t.Error("Podman down is taken for its apps removed")
+	}
+	r.now = r.now.Add(24 * time.Hour)
+	r.pass()
+
+	state, images := r.Snapshot()
+	if !reflect.DeepEqual(r.scans, []string{"sha256:1"}) {
+		t.Errorf("scanned %v, want Docker's image alone", r.scans)
+	}
+	if !reflect.DeepEqual(state.Images["sha256:2"], before.Images["sha256:2"]) || !reflect.DeepEqual(state.Told["p"], before.Told["p"]) {
+		t.Errorf("Podman's app lost its results: %+v, told %v", state.Images["sha256:2"], state.Told["p"])
+	}
+	if len(images) != 2 || images[1].ID != "sha256:2" || images[1].Engine != EnginePodman {
+		t.Errorf("inventory %+v: want Podman's image kept", images)
+	}
+	if !strings.Contains(state.LastError, "podman does not answer") {
+		t.Errorf("last error %q: want Podman's apps said not refreshed", state.LastError)
+	}
+	if want := []map[string]string{{"apps": "a, p", "count": "2"}, {"apps": "a", "count": "1"}}; !reflect.DeepEqual(r.published, want) {
+		t.Fatalf("published %v, want %v", r.published, want)
+	}
+
+	// kept on disk too: a restart while Podman is down keeps them as well
+	if kept := Load(r.Dir); len(kept.Inventory) != 2 || kept.Inventory[1].Engine != EnginePodman {
+		t.Errorf("kept inventory %+v", kept.Inventory)
+	}
+
+	// Podman back, its app unchanged
+	r.containers, r.dockerErr = []Container{docker, podman}, nil
+	r.scans = nil
+	r.pass()
+	state, _ = r.Snapshot()
+	if !reflect.DeepEqual(r.scans, []string{"sha256:1", "sha256:2"}) {
+		t.Errorf("scanned %v, want both", r.scans)
+	}
+	if len(r.published) != 2 {
+		t.Errorf("published %v: Podman's unchanged findings told again", r.published)
+	}
+	if state.LastError != "" {
+		t.Errorf("last error %q once Podman answers", state.LastError)
+	}
+
+	// an app Podman says is gone is forgotten
+	r.containers = []Container{docker}
+	r.pass()
+	if state, _ = r.Snapshot(); len(state.Told["p"]) != 0 || len(state.Images) != 1 {
+		t.Errorf("Podman's removed app is kept: %+v", state)
+	}
+}
