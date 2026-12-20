@@ -11,8 +11,20 @@ import (
 	"time"
 )
 
+// Everything known is asked for by leaving the two filters out, and nothing else.
+func TestArgsOfEvery(t *testing.T) {
+	every := strings.Join(Args("sha256:abc", "/work/cache", true, true), " ")
+	if strings.Contains(every, "--severity") || strings.Contains(every, "--ignore-unfixed") {
+		t.Fatal(every)
+	}
+	some := strings.Join(Args("sha256:abc", "/work/cache", true, false), " ")
+	if strings.Replace(some, "--severity CRITICAL,HIGH --ignore-unfixed ", "", 1) != every {
+		t.Fatalf("%s\n%s", some, every)
+	}
+}
+
 func TestArgs(t *testing.T) {
-	args := Args("sha256:abc", "/work/cache", false)
+	args := Args("sha256:abc", "/work/cache", false, false)
 	for _, pair := range [][2]string{
 		{"--severity", "CRITICAL,HIGH"}, {"--parallel", "1"}, {"--image-src", "docker"}, {"--scanners", "vuln"},
 		{"--format", "json"}, {"--cache-dir", "/work/cache"}, {"--timeout", "15m"},
@@ -35,7 +47,7 @@ func TestArgs(t *testing.T) {
 }
 
 func TestArgsOSOnly(t *testing.T) {
-	args := Args("sha256:abc", "/work/cache", true)
+	args := Args("sha256:abc", "/work/cache", true, false)
 	if i := slices.Index(args, "--pkg-types"); i < 0 || args[i+1] != "os" {
 		t.Errorf("%v: want --pkg-types os", args)
 	}
@@ -44,7 +56,7 @@ func TestArgsOSOnly(t *testing.T) {
 // An image whose name starts with a dash would be read by Trivy as an option.
 func TestArgsRefusesAnOption(t *testing.T) {
 	for _, image := range []string{"-o/etc/passwd", "--config=x", ""} {
-		if args := Args(image, "/work/cache", false); args != nil {
+		if args := Args(image, "/work/cache", false, false); args != nil {
 			t.Errorf("%q: %v, want nil", image, args)
 		}
 	}
@@ -79,7 +91,7 @@ func TestScanReturnsTheReport(t *testing.T) {
 	work := t.TempDir()
 	// the report goes to stdout; TMPDIR is the runner's
 	bin := script(t, `for a; do last=$a; done; echo "{\"tmp\":\"$TMPDIR\",\"last\":\"$last\"}"`)
-	out, err := Runner{Bin: bin, CacheDir: work, TempDir: work, Timeout: time.Minute}.Scan(context.Background(), "sha256:abc", false)
+	out, err := Runner{Bin: bin, CacheDir: work, TempDir: work, Timeout: time.Minute}.Scan(context.Background(), "sha256:abc", false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +102,7 @@ func TestScanReturnsTheReport(t *testing.T) {
 
 func TestScanFailureCarriesTrivysWords(t *testing.T) {
 	bin := script(t, `echo "FATAL the reason" >&2; exit 1`)
-	_, err := Runner{Bin: bin, CacheDir: t.TempDir(), TempDir: t.TempDir(), Timeout: time.Minute}.Scan(context.Background(), "sha256:abc", false)
+	_, err := Runner{Bin: bin, CacheDir: t.TempDir(), TempDir: t.TempDir(), Timeout: time.Minute}.Scan(context.Background(), "sha256:abc", false, false)
 	if err == nil || !strings.Contains(err.Error(), "FATAL the reason") {
 		t.Fatalf("err %v; want Trivy's last words in it", err)
 	}
@@ -99,7 +111,7 @@ func TestScanFailureCarriesTrivysWords(t *testing.T) {
 func TestScanTimeout(t *testing.T) {
 	bin := script(t, `sleep 30`)
 	start := time.Now()
-	_, err := Runner{Bin: bin, CacheDir: t.TempDir(), TempDir: t.TempDir(), Timeout: 50 * time.Millisecond}.Scan(context.Background(), "sha256:abc", false)
+	_, err := Runner{Bin: bin, CacheDir: t.TempDir(), TempDir: t.TempDir(), Timeout: 50 * time.Millisecond}.Scan(context.Background(), "sha256:abc", false, false)
 	if err == nil || time.Since(start) > 10*time.Second {
 		t.Fatalf("err %v after %s; want an error at once", err, time.Since(start))
 	}

@@ -24,6 +24,7 @@ type rig struct {
 	dockerErr  error
 	reports    map[string]string // image id -> report, or "!words" for a failure
 	scans      []string          // "id" or "id os"
+	every      []string          // the images asked for everything Trivy knows
 	db         time.Time
 	updates    map[string]bool
 	updatesErr error
@@ -56,7 +57,7 @@ func (r *rig) ImageSize(context.Context, string) (int64, error) {
 }
 func (r *rig) DBUpdatedAt() (time.Time, error) { return r.db, nil }
 
-func (r *rig) Scan(ctx context.Context, image string, osOnly bool) ([]byte, error) {
+func (r *rig) Scan(ctx context.Context, image string, osOnly, every bool) ([]byte, error) {
 	if r.entered != nil {
 		r.entered <- struct{}{}
 	}
@@ -74,6 +75,9 @@ func (r *rig) Scan(ctx context.Context, image string, osOnly bool) ([]byte, erro
 		call += " os"
 	}
 	r.scans = append(r.scans, call)
+	if every {
+		r.every = append(r.every, image)
+	}
 	report, known := r.reports[call]
 	if !known {
 		report = r.reports[image]

@@ -25,12 +25,14 @@ type Finding struct {
 
 type report struct {
 	Results []struct {
+		Class           string
 		Vulnerabilities []struct {
 			VulnerabilityID  string
 			PkgName          string
 			InstalledVersion string
 			FixedVersion     string
 			Severity         string
+			Status           string
 			Title            string
 			PrimaryURL       string
 		}
@@ -51,7 +53,8 @@ func Parse(data []byte) ([]Finding, error) {
 	for _, result := range r.Results {
 		for _, v := range result.Vulnerabilities {
 			key := [2]string{v.VulnerabilityID, v.PkgName}
-			if v.Severity != Critical && v.Severity != High || v.FixedVersion == "" || v.VulnerabilityID == "" || seen[key] {
+			// a status other than "fixed" is what --ignore-unfixed leaves out
+			if v.Severity != Critical && v.Severity != High || v.FixedVersion == "" || v.Status != "" && v.Status != "fixed" || v.VulnerabilityID == "" || seen[key] {
 				continue
 			}
 			seen[key] = true
@@ -70,4 +73,33 @@ func Parse(data []byte) ([]Finding, error) {
 	})
 
 	return findings, nil
+}
+
+// Listed is every vulnerability a report names, whatever its severity and with a fix or not.
+type Listed struct {
+	// OS are those of the system packages, Other those of the language libraries, by id
+	OS, Other map[string]bool
+	// LooksAtOS is false when the report says nothing of system packages: there are none, or
+	// Trivy does not know the distribution, and it does not say which
+	LooksAtOS bool
+}
+
+// List reads the same report as Parse.
+func List(data []byte) (Listed, error) {
+	listed := Listed{OS: map[string]bool{}, Other: map[string]bool{}}
+	var r report
+	if err := json.Unmarshal(data, &r); err != nil {
+		return listed, err
+	}
+	for _, result := range r.Results {
+		ids := listed.Other
+		if result.Class == "os-pkgs" {
+			ids, listed.LooksAtOS = listed.OS, true
+		}
+		for _, v := range result.Vulnerabilities {
+			ids[v.VulnerabilityID] = true
+		}
+	}
+
+	return listed, nil
 }
