@@ -238,6 +238,7 @@ func TestGroupImagesEngine(t *testing.T) {
 }
 
 func TestPodmanHere(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "")
 	dir := t.TempDir()
 	docker, podman := filepath.Join(dir, "docker.sock"), filepath.Join(dir, "podman.sock")
 	if PodmanHere(podman, docker) {
@@ -257,5 +258,22 @@ func TestPodmanHere(t *testing.T) {
 	}
 	if !PodmanHere(podman, docker) {
 		t.Error("two engines, and Podman is not here")
+	}
+}
+
+// As in AppManagement: with DOCKER_HOST set, Podman is here unless it is Podman's own address.
+func TestPodmanHereDockerHost(t *testing.T) {
+	dir := t.TempDir()
+	podman := filepath.Join(dir, "podman.sock")
+	if err := os.WriteFile(podman, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_HOST", "unix://"+podman)
+	if PodmanHere(podman, podman) {
+		t.Error("DOCKER_HOST is Podman's socket, and Podman counts twice")
+	}
+	t.Setenv("DOCKER_HOST", "tcp://127.0.0.1:2375")
+	if !PodmanHere(podman, podman) {
+		t.Error("DOCKER_HOST is another engine, and Podman is not here")
 	}
 }

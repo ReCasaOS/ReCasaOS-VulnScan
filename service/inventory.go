@@ -170,12 +170,16 @@ func NewPodmanSocket(path string) *DockerSocket {
 }
 
 // PodmanHere says Podman's socket is there, and is not Docker's own (podman-docker links one to
-// the other: the same engine, which Docker names), as AppManagement's engine.PodmanHere. A look
-// at the disk, no question asked: most boxes have no Podman and must pay nothing for it.
+// the other: the same engine, which Docker names), as AppManagement's engine.PodmanHere: when
+// DOCKER_HOST is set, Podman is here unless DOCKER_HOST is Podman's own address. A look at the
+// disk, no question asked: most boxes have no Podman and must pay nothing for it.
 func PodmanHere(podmanSocket, dockerSocket string) bool {
 	podman, err := os.Stat(podmanSocket)
 	if err != nil {
 		return false
+	}
+	if host := os.Getenv("DOCKER_HOST"); host != "" {
+		return host != "unix://"+podmanSocket
 	}
 	docker, err := os.Stat(dockerSocket)
 
@@ -368,21 +372,53 @@ func (e Engines) ImageSize(ctx context.Context, id string) (int64, error) {
 	return 0, err
 }
 
-// Changes follows both engines' events; when either stream ends, the other is stopped and the
-// caller asks again (Follow), which looks for what changed meanwhile.
+// podmanRetryMax is the longest wait before Podman's stream of events is asked again. A var, so
+// tests can shorten it.
+var podmanRetryMax = 5 * time.Minute
+
+// Changes follows Docker's events, and Podman's beside them (followPodman). It ends when
+// Docker's stream does, as DockerSocket.Changes: Podman's ending does not stop Docker's.
 func (e Engines) Changes(ctx context.Context, on func()) error {
-	podman := e.podman()
-	if podman == nil {
+	if e.Podman == nil || e.Here == nil {
 		return e.DockerSocket.Changes(ctx, on)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	ended := make(chan error, 2)
-	go func() { ended <- e.DockerSocket.Changes(ctx, on) }()
-	go func() { ended <- podman.Changes(ctx, on) }()
-	err := <-ended
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.followPodman(ctx, on)
+	}()
+	err := e.DockerSocket.Changes(ctx, on)
 	cancel()
-	<-ended
+	<-done
 
 	return err
+}
+
+// followPodman reads Podman's events while it is on the box, until ctx ends. Each time its
+// stream is asked (again), on is called: Podman may have made or removed containers while it
+// was not followed. A Podman that is not there is looked for every followRetry, so one
+// installed later is followed at once; a stream that keeps failing is asked less and less
+// often, up to podmanRetryMax, so a Podman down costs little.
+func (e Engines) followPodman(ctx context.Context, on func()) {
+	wait := followRetry
+	for {
+		if !e.Here() {
+			wait = followRetry
+		} else {
+			on()
+			start := time.Now()
+			_ = e.Podman.Changes(ctx, on)
+			if time.Since(start) > podmanRetryMax {
+				wait = followRetry // it was followed for a while: a new failure starts again short
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, podmanRetryMax)
+	}
 }

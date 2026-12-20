@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -359,39 +360,127 @@ func TestDockerChangesTellsEachContainerMadeOrRemoved(t *testing.T) {
 	}
 }
 
-// Podman's compatible API names a removed container "remove"; both engines' streams are read,
-// and the end of either is the end of both.
-func TestEnginesChangesFollowBoth(t *testing.T) {
-	stub := func(event string, query *string) *DockerSocket {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			*query = r.URL.Query().Get("filters")
-			w.Write([]byte(`{"Type":"container","Action":"` + event + `"}` + "\n"))
-			if event == "destroy" {
-				<-r.Context().Done() // Docker's stream stays open: Podman's end must stop it
-			}
-		}))
-		t.Cleanup(server.Close)
-		socket := NewDockerSocket("unused")
-		socket.base, socket.stream = server.URL, server.Client()
-		return socket
-	}
-	var dockerQuery, podmanQuery string
-	docker, podman := stub("destroy", &dockerQuery), stub("remove", &podmanQuery)
-	podman.podman = true
+// eventsStub is an engine's stream of events: it notes each question, sends event, and stays
+// open until the question is dropped, unless down, when it fails at once.
+type eventsStub struct {
+	mu      sync.Mutex
+	queries []string
+	asked   chan struct{}
+	down    bool
+	event   string
+}
 
-	var mu sync.Mutex
-	count := 0
-	engines := Engines{DockerSocket: docker, Podman: podman, Here: func() bool { return true }}
-	if err := engines.Changes(context.Background(), func() { mu.Lock(); count++; mu.Unlock() }); err == nil {
+func newEventsStub(t *testing.T, event string, podman bool) (*eventsStub, *DockerSocket) {
+	stub := &eventsStub{asked: make(chan struct{}, 100), event: event}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stub.mu.Lock()
+		stub.queries = append(stub.queries, r.URL.Query().Get("filters"))
+		down := stub.down
+		stub.mu.Unlock()
+		stub.asked <- struct{}{}
+		if down {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		w.Write([]byte(`{"Type":"container","Action":"` + stub.event + `"}` + "\n"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+	socket := NewDockerSocket("unused")
+	socket.base, socket.stream, socket.podman = server.URL, server.Client(), podman
+
+	return stub, socket
+}
+
+func (s *eventsStub) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.queries)
+}
+
+func waitAsked(t *testing.T, stub *eventsStub) {
+	t.Helper()
+	select {
+	case <-stub.asked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stream is not asked")
+	}
+}
+
+func shortRetries(t *testing.T) {
+	followRetry, podmanRetryMax = 5*time.Millisecond, 20*time.Millisecond
+	t.Cleanup(func() { followRetry, podmanRetryMax = 10*time.Second, 5*time.Minute })
+}
+
+// Both engines' streams are read, each with its own name for a removed container (Podman's
+// compatible API says "remove"); the end of Docker's is the end of Changes.
+func TestEnginesChangesFollowBoth(t *testing.T) {
+	docker, dockerSocket := newEventsStub(t, "destroy", false)
+	podman, podmanSocket := newEventsStub(t, "remove", true)
+	var told atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	ended := make(chan error)
+	engines := Engines{DockerSocket: dockerSocket, Podman: podmanSocket, Here: func() bool { return true }}
+	go func() { ended <- engines.Changes(ctx, func() { told.Add(1) }) }()
+	waitAsked(t, docker)
+	waitAsked(t, podman)
+	cancel()
+	if err := <-ended; err == nil {
 		t.Error("a stream that ended is an error: the caller asks again")
 	}
-	if count < 1 {
-		t.Errorf("told %d times, want Podman's change at least", count)
+	if told.Load() < 1 {
+		t.Error("nothing told")
 	}
-	if want := `{"type":["container"],"event":["create","remove"]}`; podmanQuery != want {
-		t.Errorf("Podman asked %s, want %s", podmanQuery, want)
+	if want := `{"type":["container"],"event":["create","remove"]}`; podman.queries[0] != want {
+		t.Errorf("Podman asked %s, want %s", podman.queries[0], want)
 	}
-	if want := `{"type":["container"],"event":["create","destroy"]}`; dockerQuery != want {
-		t.Errorf("Docker asked %s, want %s", dockerQuery, want)
+	if want := `{"type":["container"],"event":["create","destroy"]}`; docker.queries[0] != want {
+		t.Errorf("Docker asked %s, want %s", docker.queries[0], want)
 	}
+}
+
+// A Podman down is asked again on its own, less and less often: Docker's stream stays open.
+func TestEnginesChangesPodmanDownKeepsDocker(t *testing.T) {
+	shortRetries(t)
+	docker, dockerSocket := newEventsStub(t, "destroy", false)
+	podman, podmanSocket := newEventsStub(t, "remove", true)
+	podman.down = true
+	ctx, cancel := context.WithCancel(context.Background())
+	ended := make(chan error)
+	engines := Engines{DockerSocket: dockerSocket, Podman: podmanSocket, Here: func() bool { return true }}
+	go func() { ended <- engines.Changes(ctx, func() {}) }()
+	for range 4 {
+		waitAsked(t, podman)
+	}
+	select {
+	case err := <-ended:
+		t.Fatalf("Changes ended with Podman's stream: %v", err)
+	default:
+	}
+	if n := docker.count(); n != 1 {
+		t.Errorf("Docker's stream asked %d times, want once", n)
+	}
+	cancel()
+	<-ended
+}
+
+// A Podman installed while the service runs is followed without waiting for Docker's stream to end.
+func TestEnginesChangesPodmanInstalledLater(t *testing.T) {
+	shortRetries(t)
+	_, dockerSocket := newEventsStub(t, "destroy", false)
+	podman, podmanSocket := newEventsStub(t, "remove", true)
+	var here atomic.Bool
+	ctx, cancel := context.WithCancel(context.Background())
+	ended := make(chan error)
+	engines := Engines{DockerSocket: dockerSocket, Podman: podmanSocket, Here: here.Load}
+	go func() { ended <- engines.Changes(ctx, func() {}) }()
+	time.Sleep(20 * time.Millisecond)
+	if podman.count() != 0 {
+		t.Fatal("Podman asked before it is on the box")
+	}
+	here.Store(true)
+	waitAsked(t, podman)
+	cancel()
+	<-ended
 }
