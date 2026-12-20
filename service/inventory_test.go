@@ -2,9 +2,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -149,5 +153,127 @@ func TestDockerDown(t *testing.T) {
 	server.Close()
 	if _, err := docker.Containers(context.Background()); err == nil {
 		t.Fatal("no error from a daemon that does not answer")
+	}
+}
+
+// What Podman's Docker-compatible API answers for an app AppManagement installed on it.
+func podmanStub(t *testing.T, up bool) *DockerSocket {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/containers/json", func(w http.ResponseWriter, _ *http.Request) {
+		if !up {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`[{"Names":["/immich"],"Image":"ghcr.io/immich-app/immich-server:v2","ImageID":"sha256:dd","Labels":{"com.docker.compose.project":"immich","com.docker.compose.service":"server"}}]`))
+	})
+	mux.HandleFunc("/images/sha256:dd/json", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"Size":7}`)) })
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+
+	return &DockerSocket{client: server.Client(), base: server.URL, podman: true}
+}
+
+func here(yes bool) func() bool { return func() bool { return yes } }
+
+func TestEnginesListBoth(t *testing.T) {
+	engines := Engines{DockerSocket: dockerStub(t), Podman: podmanStub(t, true), Here: here(true)}
+	containers, err := engines.Containers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(containers) != 5 {
+		t.Fatalf("%d containers, want Docker's 4 and Podman's 1: %+v", len(containers), containers)
+	}
+	want := Container{Name: "immich", ImageID: "sha256:dd", Project: "immich", Service: "server", ImageRef: "ghcr.io/immich-app/immich-server:v2", ImageSize: 7, Engine: EnginePodman}
+	if containers[4] != want {
+		t.Fatalf("%+v, want %+v", containers[4], want)
+	}
+	if size, err := engines.ImageSize(context.Background(), "sha256:dd"); err != nil || size != 7 {
+		t.Fatalf("Podman's image: %d, err %v", size, err)
+	}
+	if size, err := engines.ImageSize(context.Background(), "sha256:aa"); err != nil || size != 310969164 {
+		t.Fatalf("Docker's image: %d, err %v", size, err)
+	}
+	if _, err := engines.ImageSize(context.Background(), "sha256:gone"); err == nil || !strings.Contains(err.Error(), "docker") {
+		t.Fatalf("an image neither has: err %v, want Docker's", err)
+	}
+}
+
+// A box without Podman asks Docker alone, as before.
+func TestEnginesWithoutPodman(t *testing.T) {
+	engines := Engines{DockerSocket: dockerStub(t), Podman: podmanStub(t, true), Here: here(false)}
+	containers, err := engines.Containers(context.Background())
+	if err != nil || len(containers) != 4 {
+		t.Fatalf("%d containers, err %v: want Docker's 4", len(containers), err)
+	}
+	if _, err := engines.ImageSize(context.Background(), "sha256:dd"); err == nil {
+		t.Fatal("Podman was asked on a box without it")
+	}
+}
+
+// A Podman that does not answer does not hold Docker's apps: they are listed, and the error
+// says Podman's are missing.
+func TestEnginesPodmanDown(t *testing.T) {
+	engines := Engines{DockerSocket: dockerStub(t), Podman: podmanStub(t, false), Here: here(true)}
+	containers, err := engines.Containers(context.Background())
+	if !errors.Is(err, ErrPodmanDown) || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("err %v: want ErrPodmanDown with Podman's answer", err)
+	}
+	if len(containers) != 4 {
+		t.Fatalf("%d containers, want Docker's 4", len(containers))
+	}
+}
+
+// Podman's containers say so; an image both engines run is Docker's.
+func TestGroupImagesEngine(t *testing.T) {
+	images := GroupImages([]Container{
+		{Name: "p-1", ImageID: "sha256:1", Project: "p", Engine: EnginePodman},
+		{Name: "d-1", ImageID: "sha256:2", Project: "d"},
+		{Name: "p-2", ImageID: "sha256:2", Project: "p", Engine: EnginePodman},
+	})
+	if images[0].Engine != EnginePodman || images[1].Engine != "" {
+		t.Fatalf("%+v", images)
+	}
+}
+
+func TestPodmanHere(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "")
+	dir := t.TempDir()
+	docker, podman := filepath.Join(dir, "docker.sock"), filepath.Join(dir, "podman.sock")
+	if PodmanHere(podman, docker) {
+		t.Error("no socket, and Podman is here")
+	}
+	if err := os.WriteFile(podman, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !PodmanHere(podman, docker) {
+		t.Error("Podman's socket alone, and Podman is not here")
+	}
+	if PodmanHere(podman, podman) {
+		t.Error("Podman's socket is Docker's own (podman-docker), and it counts twice")
+	}
+	if err := os.WriteFile(docker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !PodmanHere(podman, docker) {
+		t.Error("two engines, and Podman is not here")
+	}
+}
+
+// As in AppManagement: with DOCKER_HOST set, Podman is here unless it is Podman's own address.
+func TestPodmanHereDockerHost(t *testing.T) {
+	dir := t.TempDir()
+	podman := filepath.Join(dir, "podman.sock")
+	if err := os.WriteFile(podman, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_HOST", "unix://"+podman)
+	if PodmanHere(podman, podman) {
+		t.Error("DOCKER_HOST is Podman's socket, and Podman counts twice")
+	}
+	t.Setenv("DOCKER_HOST", "tcp://127.0.0.1:2375")
+	if !PodmanHere(podman, podman) {
+		t.Error("DOCKER_HOST is another engine, and Podman is not here")
 	}
 }

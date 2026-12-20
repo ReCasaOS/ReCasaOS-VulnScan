@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -27,7 +29,17 @@ type Container struct {
 	ImageRef string
 	// ImageSize is 0 when the image is gone.
 	ImageSize int64
+	// Engine is EnginePodman for a container of Podman, empty for Docker's.
+	Engine string
 }
+
+// EnginePodman names Podman's containers and images; Docker's name none, so that what a box
+// without Podman keeps is what it kept before.
+const EnginePodman = "podman"
+
+// ErrPodmanDown is the listing of Docker's containers alone: Podman is on the box and did not
+// answer.
+var ErrPodmanDown = errors.New("podman does not answer: its apps keep their last results")
 
 // Image is one image to scan, and who uses it.
 type Image struct {
@@ -40,6 +52,11 @@ type Image struct {
 	// Uses says how the containers of this image name it, and as which service: what a person
 	// knows the image by. Only the containers that say either are kept.
 	Uses []Use `json:",omitempty"`
+	// Engine is EnginePodman for an image only Podman's containers use; empty for Docker's.
+	Engine string `json:",omitempty"`
+
+	// stale: Podman did not answer, and the image is the last pass's, kept unscanned.
+	stale bool
 }
 
 // Use is how one container names its image.
@@ -81,8 +98,11 @@ func GroupImages(containers []Container) []Image {
 	for _, c := range containers {
 		image := byID[c.ImageID]
 		if image == nil {
-			image = &Image{ID: c.ImageID, Size: c.ImageSize}
+			image = &Image{ID: c.ImageID, Size: c.ImageSize, Engine: c.Engine}
 			byID[c.ImageID] = image
+		}
+		if c.Engine == "" {
+			image.Engine = "" // an image both engines have is read from Docker (trivy.Args)
 		}
 		owner := c.Project
 		if c.Project != "" {
@@ -124,6 +144,8 @@ type DockerSocket struct {
 	// stream has no time limit: it reads the daemon's events for as long as they come.
 	stream *http.Client
 	base   string
+	// podman is Podman's Docker-compatible API, which names a removed container otherwise.
+	podman bool
 }
 
 func NewDockerSocket(path string) *DockerSocket {
@@ -138,6 +160,32 @@ func NewDockerSocket(path string) *DockerSocket {
 	}
 }
 
+// NewPodmanSocket asks Podman on its socket, through the Docker-compatible API it serves there:
+// the one AppManagement installs apps on Podman with, compose labels and all.
+func NewPodmanSocket(path string) *DockerSocket {
+	podman := NewDockerSocket(path)
+	podman.podman = true
+
+	return podman
+}
+
+// PodmanHere says Podman's socket is there, and is not Docker's own (podman-docker links one to
+// the other: the same engine, which Docker names), as AppManagement's engine.PodmanHere: when
+// DOCKER_HOST is set, Podman is here unless DOCKER_HOST is Podman's own address. A look at the
+// disk, no question asked: most boxes have no Podman and must pay nothing for it.
+func PodmanHere(podmanSocket, dockerSocket string) bool {
+	podman, err := os.Stat(podmanSocket)
+	if err != nil {
+		return false
+	}
+	if host := os.Getenv("DOCKER_HOST"); host != "" {
+		return host != "unix://"+podmanSocket
+	}
+	docker, err := os.Stat(dockerSocket)
+
+	return err != nil || !os.SameFile(podman, docker)
+}
+
 func (d *DockerSocket) get(ctx context.Context, path string, into interface{}) (status int, err error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, d.base+path, nil)
 	if err != nil {
@@ -150,7 +198,7 @@ func (d *DockerSocket) get(ctx context.Context, path string, into interface{}) (
 	defer response.Body.Close()
 
 	if response.StatusCode != http.StatusOK {
-		return response.StatusCode, fmt.Errorf("docker answered %s to %s", response.Status, path)
+		return response.StatusCode, fmt.Errorf("%s answered %s to %s", d.name(), response.Status, path)
 	}
 
 	return response.StatusCode, json.NewDecoder(io.LimitReader(response.Body, 64<<20)).Decode(into)
@@ -194,9 +242,13 @@ func (d *DockerSocket) Containers(ctx context.Context) ([]Container, error) {
 		if l.Labels["com.docker.compose.oneoff"] == "True" {
 			service, ref = "", ""
 		}
+		engine := ""
+		if d.podman {
+			engine = EnginePodman
+		}
 		containers = append(containers, Container{
 			Name: name, ImageID: l.ImageID, Project: l.Labels["com.docker.compose.project"], ImageSize: sizes[l.ImageID],
-			Service: service, ImageRef: ref,
+			Service: service, ImageRef: ref, Engine: engine,
 		})
 	}
 
@@ -207,7 +259,11 @@ func (d *DockerSocket) Containers(ctx context.Context) ([]Container, error) {
 // events ends or ctx does; it always returns an error. A container is made when an app is
 // installed, updated or changed, and removed with the app: not when it is restarted.
 func (d *DockerSocket) Changes(ctx context.Context, on func()) error {
-	filters := url.QueryEscape(`{"type":["container"],"event":["create","destroy"]}`)
+	removed := "destroy"
+	if d.podman {
+		removed = "remove" // Podman's compatible API keeps its own name for it
+	}
+	filters := url.QueryEscape(`{"type":["container"],"event":["create","` + removed + `"]}`)
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, d.base+"/events?filters="+filters, nil)
 	if err != nil {
 		return err
@@ -219,7 +275,7 @@ func (d *DockerSocket) Changes(ctx context.Context, on func()) error {
 	defer response.Body.Close()
 
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("docker answered %s to /events", response.Status)
+		return fmt.Errorf("%s answered %s to /events", d.name(), response.Status)
 	}
 	for events := json.NewDecoder(response.Body); ; on() {
 		var event struct{}
@@ -250,4 +306,119 @@ func (d *DockerSocket) RootDir(ctx context.Context) (string, error) {
 	}
 
 	return info.DockerRootDir, nil
+}
+
+func (d *DockerSocket) name() string {
+	if d.podman {
+		return "podman"
+	}
+
+	return "docker"
+}
+
+// podmanListTimeout is how long Podman has to list what it runs, as AppManagement gives it.
+const podmanListTimeout = 5 * time.Second
+
+// Engines is Docker, and Podman while the box has it: AppManagement installs apps on either. It
+// asks Docker alone on a box without Podman, as before. Where Docker keeps its data stays the
+// workspace (Workspace).
+type Engines struct {
+	*DockerSocket
+	Podman *DockerSocket
+	// Here says Podman is on the box now (PodmanHere): it can be installed while the service runs.
+	Here func() bool
+}
+
+func (e Engines) podman() *DockerSocket {
+	if e.Podman == nil || e.Here == nil || !e.Here() {
+		return nil
+	}
+
+	return e.Podman
+}
+
+// Containers lists the containers of both engines. A Podman that does not answer does not hold
+// Docker's apps, as in AppManagement: Docker's containers are given, with ErrPodmanDown, and
+// the scanner keeps what it knew of Podman's (Scanner.images).
+func (e Engines) Containers(ctx context.Context) ([]Container, error) {
+	containers, err := e.DockerSocket.Containers(ctx)
+	podman := e.podman()
+	if err != nil || podman == nil {
+		return containers, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, podmanListTimeout)
+	defer cancel()
+	more, err := podman.Containers(ctx)
+	if err != nil {
+		// not logged: the pass keeps it as its last error, and Follow asks every few seconds
+		return containers, fmt.Errorf("%w (%w)", ErrPodmanDown, err)
+	}
+
+	return append(containers, more...), nil
+}
+
+// ImageSize asks Docker, then Podman for an image Docker does not have: Trivy reads it in that
+// order too (trivy.Args). A name both engines have is Docker's.
+func (e Engines) ImageSize(ctx context.Context, id string) (int64, error) {
+	size, err := e.DockerSocket.ImageSize(ctx, id)
+	podman := e.podman()
+	if err == nil || podman == nil {
+		return size, err
+	}
+	if size, errPodman := podman.ImageSize(ctx, id); errPodman == nil {
+		return size, nil
+	}
+
+	return 0, err
+}
+
+// podmanRetryMax is the longest wait before Podman's stream of events is asked again. A var, so
+// tests can shorten it.
+var podmanRetryMax = 5 * time.Minute
+
+// Changes follows Docker's events, and Podman's beside them (followPodman). It ends when
+// Docker's stream does, as DockerSocket.Changes: Podman's ending does not stop Docker's.
+func (e Engines) Changes(ctx context.Context, on func()) error {
+	if e.Podman == nil || e.Here == nil {
+		return e.DockerSocket.Changes(ctx, on)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.followPodman(ctx, on)
+	}()
+	err := e.DockerSocket.Changes(ctx, on)
+	cancel()
+	<-done
+
+	return err
+}
+
+// followPodman reads Podman's events while it is on the box, until ctx ends. Each time its
+// stream is asked (again), on is called: Podman may have made or removed containers while it
+// was not followed. A Podman that is not there is looked for every followRetry, so one
+// installed later is followed at once; a stream that keeps failing is asked less and less
+// often, up to podmanRetryMax, so a Podman down costs little.
+func (e Engines) followPodman(ctx context.Context, on func()) {
+	wait := followRetry
+	for {
+		if !e.Here() {
+			wait = followRetry
+		} else {
+			on()
+			start := time.Now()
+			_ = e.Podman.Changes(ctx, on)
+			if time.Since(start) > podmanRetryMax {
+				wait = followRetry // it was followed for a while: a new failure starts again short
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, podmanRetryMax)
+	}
 }

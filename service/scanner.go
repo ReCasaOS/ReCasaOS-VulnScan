@@ -247,12 +247,15 @@ func (s *Scanner) run(ctx context.Context, only string) {
 		fail("the box stayed busy")
 	} else if tmp, err := s.emptyTmp(ctx); err != nil {
 		fail(err.Error())
-	} else if listed, err := s.Docker.Containers(ctx); err != nil {
+	} else if listed, err := s.images(ctx, state.Inventory); err != nil && !errors.Is(err, ErrPodmanDown) {
 		fail(err.Error())
 	} else {
+		if err != nil {
+			fail(err.Error()) // Podman's apps were not scanned: the status says so
+		}
 		// a box whose images or apps changed is scanned whole; how the containers name an image is no
 		// such change, and is kept as it is now
-		if listed := GroupImages(listed); only == "" || !sameImages(listed, state.Inventory) {
+		if only == "" || !sameImages(listed, state.Inventory) {
 			state.Inventory, only = listed, ""
 		} else {
 			state.Inventory = listed
@@ -345,6 +348,9 @@ func (s *Scanner) scan(ctx context.Context, tmp string, state *State, only strin
 			fail(ctx.Err().Error())
 			return
 		}
+		if image.stale {
+			continue // Podman does not answer: Trivy could not read it, its last results stay
+		}
 
 		previous, scanned := state.Images[image.ID]
 		scanned = scanned && previous.Skipped == ""
@@ -376,6 +382,33 @@ func (s *Scanner) scan(ctx context.Context, tmp string, state *State, only strin
 			state.Images[image.ID] = ImageResult{Skipped: SkippedFailed}
 		}
 	}
+}
+
+// images is the images of the box now. While Podman does not answer (ErrPodmanDown, which it
+// returns with them), the images of Podman's apps at the last pass stay in, unscanned, with
+// their results and what was told of them: a Podman down for a while must not have its apps
+// forgotten, nor their vulnerabilities told again when it answers. Only Podman forgets its apps.
+//
+// shortcut: an image id both engines had at the last pass is Docker's, and its Podman apps are
+// not kept while Podman is down; keep apps per engine if a box ever shares images that way.
+func (s *Scanner) images(ctx context.Context, last []Image) ([]Image, error) {
+	listed, err := s.Docker.Containers(ctx)
+	if err != nil && !errors.Is(err, ErrPodmanDown) {
+		return nil, err
+	}
+	images := GroupImages(listed)
+	if err == nil {
+		return images, nil
+	}
+	for _, image := range last {
+		if image.Engine == EnginePodman && !slices.ContainsFunc(images, func(i Image) bool { return i.ID == image.ID }) {
+			image.stale = true
+			images = append(images, image)
+		}
+	}
+	slices.SortFunc(images, func(a, b Image) int { return strings.Compare(a.ID, b.ID) })
+
+	return images, err
 }
 
 func (s *Scanner) scanOne(ctx context.Context, image string, osOnly bool) (ImageResult, error) {

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"strings"
 	"sync"
@@ -70,12 +71,12 @@ func (s *Scanner) Follow(ctx context.Context, changes func(ctx context.Context, 
 // images of today. Containers made by hand do not count: a job that makes one every minute
 // must not scan every minute, and the night scans them.
 func (s *Scanner) appsChanged(ctx context.Context) ([]Image, bool) {
-	listed, err := s.Docker.Containers(ctx)
-	if err != nil {
+	_, inventory := s.Snapshot()
+	// Podman down keeps its images of the last pass in today: no change, nothing forgotten
+	today, err := s.images(ctx, inventory)
+	if err != nil && !errors.Is(err, ErrPodmanDown) {
 		return nil, false // Docker does not answer: the stream is lost too, and looks again
 	}
-	today := GroupImages(listed)
-	_, inventory := s.Snapshot()
 
 	return today, !maps.Equal(appImages(today), appImages(inventory))
 }
